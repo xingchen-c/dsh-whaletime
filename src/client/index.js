@@ -1,0 +1,331 @@
+window.__ModuleLoader__.load({
+  id: 'dsh-whaletime',
+  factory(require) {
+    const React = require('react');
+    const h = React.createElement;
+    const { useState, useEffect, useSyncExternalStore, useId } = React;
+    const css = `
+      .whale-settings { max-width:760px; color:var(--dsw-alias-label-primary); padding:8px 4px 24px; font-size:14px; line-height:1.6; }
+      .whale-settings * { box-sizing:border-box; }
+      .whale-settings h2 { margin:0 0 6px; font-size:21px; font-weight:600; }
+      .whale-settings h3 { margin:0; font-size:15px; font-weight:600; }
+      .whale-settings p { margin:6px 0 14px; }
+      .whale-settings .muted { color:var(--dsw-alias-label-secondary); font-size:13px; }
+      .whale-settings section { border-top:1px solid var(--dsw-alias-border-l1); padding:22px 0; }
+      .whale-settings .heading { display:flex; align-items:center; justify-content:space-between; gap:16px; }
+      .whale-settings fieldset { margin:0; padding:0; border:0; min-width:0; }
+      .whale-settings .fields { display:grid; grid-template-columns:1fr 1fr; gap:20px; margin-top:18px; }
+      .whale-settings label { display:block; font-size:13px; }
+      .whale-settings .field-label { display:block; margin:7px 0; font-size:13px; }
+      .whale-settings input[type=number], .whale-settings input[type=search], .whale-settings input[type=text], .whale-settings input[type=time] { display:block; width:100%; margin:7px 0; padding:9px 11px; border:1px solid var(--dsw-alias-border-l2); border-radius:6px; background:var(--dsw-alias-bg-base); color:inherit; font:inherit; }
+      .whale-settings input[type=checkbox], .whale-settings input[type=radio] { width:18px; height:18px; accent-color:var(--dsw-alias-brand-primary); cursor:pointer; }
+      .whale-settings .scope-modes { display:flex; flex-wrap:wrap; gap:8px 24px; margin:12px 0 8px; }
+      .whale-settings .scope-modes label { display:flex; align-items:center; gap:8px; cursor:pointer; }
+      .whale-settings .scope-modes input { margin:0; }
+      .whale-settings small { display:block; color:var(--dsw-alias-label-secondary); font-size:12px; }
+      .whale-settings .times { display:flex; align-items:flex-end; gap:8px; }
+      .whale-settings .times label { flex:1; min-width:0; }
+      .whale-settings .times input { margin:4px 0 0; }
+      .whale-settings .times .dash { padding-bottom:10px; color:var(--dsw-alias-label-secondary); }
+      .whale-settings .example { margin:18px 0 2px; padding:13px 15px; border-left:3px solid var(--dsw-alias-brand-primary); background:var(--dsw-alias-bg-layer-1); font-size:13px; }
+      .whale-settings .actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding-top:18px; border-top:1px solid var(--dsw-alias-border-l1); }
+      .whale-settings button { padding:8px 14px; border:1px solid var(--dsw-alias-border-l2); border-radius:6px; background:var(--dsw-alias-bg-base); color:inherit; font:inherit; cursor:pointer; }
+      .whale-settings button.primary { background:var(--dsw-alias-brand-primary); color:var(--dsw-alias-brand-on-primary, #fff); border-color:transparent; }
+      .whale-settings button:disabled { opacity:.5; cursor:default; }
+      .whale-settings :focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:3px; }
+      .whale-settings .error { color:var(--dsw-alias-state-error-primary); }
+      .whale-settings .status { font-size:13px; }
+      .whale-settings .session-list { max-height:250px; overflow:auto; border:1px solid var(--dsw-alias-border-l2); border-radius:6px; margin:12px 0 8px; }
+      .whale-settings .session-option { display:flex; align-items:flex-start; gap:12px; padding:10px 12px; cursor:pointer; }
+      .whale-settings .session-option + .session-option { border-top:1px solid var(--dsw-alias-border-l1); }
+      .whale-settings .session-option input { flex-shrink:0; margin-top:3px; }
+      .whale-settings .session-option span { min-width:0; overflow-wrap:anywhere; }
+      .whale-settings .session-option strong { font-weight:500; }
+      @media(max-width:540px) { .whale-settings .fields { grid-template-columns:1fr; gap:14px; } }
+    `;
+    const defaultActive = { start: '08:00', end: '23:00' };
+    const defaultQuiet = { start: '22:00', end: '08:00' };
+    const windowParts = (value, fallback) => {
+      const match = /^(\d{2}:\d{2})-(\d{2}:\d{2})$/.exec(value ?? '');
+      return match ? { start: match[1], end: match[2] } : fallback;
+    };
+    const minutesOf = value => {
+      const [hours, minutes] = value.split(':').map(Number);
+      return hours * 60 + minutes;
+    };
+    const windowLength = (start, end) => {
+      const from = minutesOf(start), to = minutesOf(end);
+      return from === to ? 1440 : (to - from + 1440) % 1440;
+    };
+    const editable = value => {
+      const active = windowParts(value.active, defaultActive);
+      const quiet = windowParts(value.quiet, defaultQuiet);
+      return {
+        scopeMode: value.scopeMode ?? 'sessions',
+        sessionIds: [...(value.sessionIds ?? [])],
+        workspacePaths: [...(value.workspacePaths ?? [])],
+        timezone: value.timezone ?? 'Asia/Shanghai',
+        activeStart: active.start, activeEnd: active.end,
+        minMinutes: String(value.minMinutes ?? 60),
+        maxMinutes: String(value.maxMinutes ?? 180),
+        idleMinutes: String(value.idleMinutes ?? 10),
+        mergeMinutes: String(value.mergeMinutes ?? 5),
+        quietStart: quiet.start, quietEnd: quiet.end,
+        cooldownMinutes: String(value.cooldownMinutes ?? 120),
+        dailyLimit: String(value.dailyLimit ?? 2),
+        nearThresholdMinutes: String(value.nearThresholdMinutes ?? 20),
+        nearFactor: String(value.nearFactor ?? 0.15),
+        farThresholdMinutes: String(value.farThresholdMinutes ?? 360),
+        farFactor: String(value.farFactor ?? 1.5),
+      };
+    };
+
+    function Settings({ form, sessions, workspaces }) {
+      const snapshot = useSyncExternalStore(
+        listener => form.subscribe(listener), () => form.getSnapshot(),
+      );
+      const [draft, setDraft] = useState(null);
+      const [revision, setRevision] = useState();
+      const [dirty, setDirty] = useState(false);
+      const [busy, setBusy] = useState(false);
+      const [notice, setNotice] = useState('');
+      const [error, setError] = useState('');
+      const [search, setSearch] = useState('');
+      const [listError, setListError] = useState('');
+      const [refreshing, setRefreshing] = useState(false);
+      const catalog = useSyncExternalStore(
+        listener => sessions.list.subscribe(listener), () => sessions.list.getSnapshot(),
+      );
+      const workspace = useSyncExternalStore(
+        listener => workspaces.list.subscribe(listener), () => workspaces.list.getSnapshot(),
+      );
+      const id = useId();
+      const reset = () => {
+        if (!snapshot.value) return;
+        setDraft(editable(snapshot.value)); setRevision(snapshot.revision);
+        setDirty(false); setNotice(''); setError('');
+      };
+      useEffect(() => {
+        if (!dirty && snapshot.status === 'ready' && snapshot.value) {
+          setDraft(editable(snapshot.value)); setRevision(snapshot.revision);
+        }
+      }, [snapshot, dirty]);
+      const change = (key, value) => {
+        setDraft(current => ({ ...current, [key]: value }));
+        setDirty(true); setNotice(''); setError('');
+      };
+      async function save(event) {
+        event.preventDefault();
+        if (busy || !draft || !snapshot.writable) return;
+        const sessionIds = [...new Set(draft.sessionIds)];
+        const workspacePaths = [...new Set(draft.workspacePaths)];
+        const timezone = draft.timezone.trim();
+        if (!timezone) { setError('请填写时区，例如 Asia/Shanghai。'); return; }
+        try { Intl.DateTimeFormat('en-US', { timeZone: timezone }); }
+        catch { setError('时区无效，请使用 IANA 时区名，例如 Asia/Shanghai。'); return; }
+        const minMinutes = Number(draft.minMinutes), maxMinutes = Number(draft.maxMinutes);
+        const idleMinutes = Number(draft.idleMinutes), mergeMinutes = Number(draft.mergeMinutes);
+        const cooldownMinutes = Number(draft.cooldownMinutes), dailyLimit = Number(draft.dailyLimit);
+        const nearThresholdMinutes = Number(draft.nearThresholdMinutes), farThresholdMinutes = Number(draft.farThresholdMinutes);
+        const nearFactor = Number(draft.nearFactor), farFactor = Number(draft.farFactor);
+        const numbers = [minMinutes, maxMinutes, idleMinutes, mergeMinutes, cooldownMinutes, dailyLimit, nearThresholdMinutes, farThresholdMinutes];
+        if (!numbers.every(Number.isSafeInteger)) { setError('时间间隔和次数必须填写整数。'); return; }
+        if (![nearFactor, farFactor].every(value => Number.isFinite(value) && value >= 0)) {
+          setError('时机因子须为非负数。'); return;
+        }
+        const activeLength = windowLength(draft.activeStart, draft.activeEnd);
+        if (minMinutes < 1 || maxMinutes < minMinutes) {
+          setError('自然醒最短间隔至少为 1 分钟，且不能大于最长间隔。'); return;
+        }
+        if (activeLength < 1440 && minMinutes >= activeLength) {
+          setError(`最短自然醒间隔应小于活跃时段长度（${activeLength} 分钟）。`); return;
+        }
+        if (idleMinutes < 0 || mergeMinutes < 0 || cooldownMinutes < 0 || dailyLimit < 0 || nearThresholdMinutes < 0) {
+          setError('空闲、合并、冷却、时机阈值和每日上限不能为负数。'); return;
+        }
+        if (farThresholdMinutes < nearThresholdMinutes) {
+          setError('冷久了阈值不能小于刚聊过阈值。'); return;
+        }
+        const active = `${draft.activeStart}-${draft.activeEnd}`;
+        const quiet = `${draft.quietStart}-${draft.quietEnd}`;
+        setBusy(true); setError(''); setNotice('');
+        try {
+          const accepted = await form.mutate(Object.entries({
+            scopeMode: draft.scopeMode, sessionIds, workspacePaths, timezone, active, minMinutes, maxMinutes,
+            idleMinutes, mergeMinutes, quiet, cooldownMinutes, dailyLimit,
+            nearThresholdMinutes, nearFactor, farThresholdMinutes, farFactor,
+          }).map(([field, value]) => ({ op: 'set', path: [field], value })), revision);
+          if (accepted) { setDirty(false); setNotice('已保存，立即生效。'); }
+          else setError('设置已变化或保存被拒绝，请重新读取后再试。');
+        } catch { setError('保存失败，请检查与 DSH 的连接后重试。'); }
+        finally { setBusy(false); }
+      }
+      if (snapshot.status !== 'ready' || !draft) return h('div', { className: 'whale-settings', role: 'status' },
+        snapshot.status === 'unavailable' ? '当前主机未提供鲸时设置，请检查插件是否已启用。' : '正在读取鲸时设置…');
+      const byWorkspace = draft.scopeMode === 'workspaces';
+      const saved = snapshot.value;
+      const savedWorkspace = saved.scopeMode === 'workspaces';
+      const inactive = (savedWorkspace ? saved.sessionIds : saved.workspacePaths)?.length ?? 0;
+      const archived = new Set(workspace.archivedSessionIds);
+      const rows = catalog.ids.map(key => catalog.byId[key]).filter(row => row && !archived.has(row.id)
+        && row.origin !== 'side' && row.origin !== 'subagent');
+      const covered = rows.filter(row => savedWorkspace
+        ? saved.workspacePaths?.includes(row.cwd) : saved.sessionIds?.includes(row.id));
+      const loaded = catalog.phase === 'ready' && workspace.phase === 'ready';
+      const scopeLabel = byWorkspace ? '工作区' : '会话';
+      const selectionKey = byWorkspace ? 'workspacePaths' : 'sessionIds';
+      const selected = draft[selectionKey];
+      const ids = [...new Set(byWorkspace
+        ? [...rows.map(row => row.cwd).filter(Boolean), ...draft.workspacePaths]
+        : [...rows.map(row => row.id), ...draft.sessionIds])];
+      const options = ids.map(key => {
+        if (byWorkspace) return { key, title: key.split(/[\\/]/).filter(Boolean).pop() || key, detail: key };
+        const row = catalog.byId[key];
+        return {
+          key,
+          title: row?.displayTitle ?? '列表中未找到的已选会话',
+          detail: row?.cwd ? `${row.cwd} · ${key.replace(/^session-/, '').slice(0, 8)}` : key,
+        };
+      }).filter(row => `${row.title} ${row.detail} ${row.key}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
+      const refresh = async () => {
+        setRefreshing(true); setListError('');
+        try { await sessions.refresh(); }
+        catch { setListError(`${scopeLabel}列表刷新失败，请重试。已有选择会保留。`); }
+        finally { setRefreshing(false); }
+      };
+      const activeText = draft.activeStart === draft.activeEnd ? '全天' : `${draft.activeStart}–${draft.activeEnd}`;
+      return h('div', { className: 'whale-settings' },
+        h('h2', null, '鲸时'),
+        h('p', { className: 'muted' }, '让原会话在合适的时候自然醒，也可以给自己安排计划。'),
+        h('form', { onSubmit: save },
+          h('fieldset', { disabled: busy || !snapshot.writable },
+            h('section', null, h('h3', null, '生效范围'),
+              h('div', { className: 'example', style: { margin: '10px 0 16px', overflowWrap: 'anywhere' } },
+                h('strong', null, `当前按${savedWorkspace ? '工作区' : '会话'}生效`),
+                savedWorkspace && h('div', null, saved.workspacePaths?.join('、') || '未选择工作区'),
+                loaded ? h('details', null,
+                  h('summary', null, `覆盖 ${covered.length} 个会话`),
+                  covered.map(row => h('div', { key: row.id }, `${row.displayTitle} · ${row.id.replace(/^session-/, '').slice(0, 8)}`)))
+                  : h('div', null, '正在核对会话列表…'),
+                inactive > 0 && h('div', { className: 'muted' }, `已保留 ${inactive} 个${savedWorkspace ? '会话' : '工作区'}的选择，当前不参与匹配。`),
+                dirty && h('div', null, '下方修改保存后生效。')),
+              h('div', { className: 'scope-modes', role: 'group', 'aria-label': '生效范围方式' },
+                [['workspaces', '按工作区'], ['sessions', '按会话']].map(([value, label]) => h('label', { key: value },
+                  h('input', { type: 'radio', name: id + '-scope', value, checked: draft.scopeMode === value,
+                    onChange: () => { change('scopeMode', value); setSearch(''); } }), label))),
+              h('p', { className: 'muted' }, byWorkspace
+                ? '对所选目录中现有和新建的会话生效，不含子目录，沿用那里的人设、记忆和工具；不选则保持休眠。'
+                : '鲸时只唤醒下面勾选的原会话，沿用那里的人设、记忆和工具；不选则保持休眠。'),
+              h('label', { htmlFor: id + '-search' }, `查找${scopeLabel}`,
+                h('input', { id: id + '-search', type: 'search', value: search, placeholder: byWorkspace ? '搜索工作区名称或路径' : '搜索会话名称或路径',
+                  onChange: event => setSearch(event.target.value) })),
+              h('div', { className: 'session-list', role: 'group', 'aria-label': `选择生效${scopeLabel}` },
+                options.map(row => h('label', { className: 'session-option', key: row.key },
+                  h('input', { type: 'checkbox', checked: selected.includes(row.key),
+                    onChange: event => change(selectionKey, event.target.checked
+                      ? [...selected, row.key] : selected.filter(value => value !== row.key)) }),
+                  h('span', null, h('strong', null, row.title), h('small', null, row.detail)))),
+                !options.length && h('p', { className: 'muted', style: { padding: '0 12px' } },
+                  search ? `没有匹配的${scopeLabel}。` : catalog.phase === 'ready'
+                    ? byWorkspace ? '暂无工作区，请先创建带工作目录的会话再刷新。' : '暂无会话，请先创建会话再刷新。'
+                    : `正在读取${scopeLabel}列表…`)),
+              h('div', { className: 'heading' }, h('small', null, `已选择 ${selected.length} 个${scopeLabel}`),
+                h('button', { type: 'button', onClick: refresh, disabled: refreshing }, refreshing ? '刷新中…' : '刷新列表')),
+              listError && h('p', { className: 'error', role: 'alert' }, listError)),
+            h('section', null,
+              h('h3', null, '自然醒'),
+              h('p', { className: 'muted' }, '只在活跃时段内自然醒；开始和结束相同表示全天。'),
+              h('div', { className: 'fields' },
+                h('label', { htmlFor: id + '-timezone' }, '时区',
+                  h('input', { id: id + '-timezone', type: 'text', value: draft.timezone, placeholder: 'Asia/Shanghai', required: true,
+                    onChange: event => change('timezone', event.target.value) })),
+                h('div', null, h('span', { className: 'field-label' }, '活跃时段'),
+                  h('div', { className: 'times' },
+                    h('label', null, h('small', null, '开始'),
+                      h('input', { type: 'time', value: draft.activeStart, required: true, 'aria-label': '活跃时段开始',
+                        onChange: event => change('activeStart', event.target.value) })),
+                    h('span', { className: 'dash', 'aria-hidden': 'true' }, '—'),
+                    h('label', null, h('small', null, '结束'),
+                      h('input', { type: 'time', value: draft.activeEnd, required: true, 'aria-label': '活跃时段结束',
+                        onChange: event => change('activeEnd', event.target.value) })))),
+                h('label', { htmlFor: id + '-min' }, '最短间隔（分钟）',
+                  h('input', { id: id + '-min', type: 'number', min: 1, step: 1, required: true,
+                    value: draft.minMinutes, onChange: event => change('minMinutes', event.target.value) })),
+                h('label', { htmlFor: id + '-max' }, '最长间隔（分钟）',
+                  h('input', { id: id + '-max', type: 'number', min: 1, step: 1, required: true,
+                    value: draft.maxMinutes, onChange: event => change('maxMinutes', event.target.value) }))),
+              h('small', null, '每次自然醒后，会在最短与最长间隔之间随机安排下一次。')),
+            h('section', null,
+              h('h3', null, '空闲与合并'),
+              h('div', { className: 'fields' },
+                h('label', { htmlFor: id + '-idle' }, '用户刚聊完后的等待（分钟）',
+                  h('input', { id: id + '-idle', type: 'number', min: 0, step: 1, required: true,
+                    value: draft.idleMinutes, onChange: event => change('idleMinutes', event.target.value) })),
+                h('label', { htmlFor: id + '-merge' }, '临近计划合并窗口（分钟）',
+                  h('input', { id: id + '-merge', type: 'number', min: 0, step: 1, required: true,
+                    value: draft.mergeMinutes, onChange: event => change('mergeMinutes', event.target.value) }))),
+              h('small', null, '刚聊完后至少静候这么久再唤醒；相距不超过合并窗口的唤醒时间会合到较晚的那次一起处理。')),
+            h('section', null,
+              h('h3', null, '主动联系限制'),
+              h('p', { className: 'muted' }, '限制会写进唤醒提示，由小鲸鱼自行遵守；不会拦截 QQ 出站消息。'),
+              h('div', { className: 'fields' },
+                h('div', null, h('span', { className: 'field-label' }, '免打扰时段'),
+                  h('div', { className: 'times' },
+                    h('label', null, h('small', null, '开始'),
+                      h('input', { type: 'time', value: draft.quietStart, required: true, 'aria-label': '免打扰时段开始',
+                        onChange: event => change('quietStart', event.target.value) })),
+                    h('span', { className: 'dash', 'aria-hidden': 'true' }, '—'),
+                    h('label', null, h('small', null, '结束'),
+                      h('input', { type: 'time', value: draft.quietEnd, required: true, 'aria-label': '免打扰时段结束',
+                        onChange: event => change('quietEnd', event.target.value) })))),
+                h('label', { htmlFor: id + '-cooldown' }, '搭话冷却（分钟）',
+                  h('input', { id: id + '-cooldown', type: 'number', min: 0, step: 1, required: true,
+                    value: draft.cooldownMinutes, onChange: event => change('cooldownMinutes', event.target.value) })),
+                h('label', { htmlFor: id + '-daily' }, '每日主动联系上限（次）',
+                  h('input', { id: id + '-daily', type: 'number', min: 0, step: 1, required: true,
+                    value: draft.dailyLimit, onChange: event => change('dailyLimit', event.target.value) }))),
+              h('small', null, '免打扰支持跨午夜，例如 22:00–08:00；每日上限按开始时区计算。'),
+              h('div', { className: 'fields' },
+                h('label', { htmlFor: id + '-near-threshold' }, '刚聊过阈值（分钟）',
+                  h('input', { id: id + '-near-threshold', type: 'number', min: 0, step: 1, required: true,
+                    value: draft.nearThresholdMinutes, onChange: event => change('nearThresholdMinutes', event.target.value) })),
+                h('label', { htmlFor: id + '-near-factor' }, '刚聊过时机因子',
+                  h('input', { id: id + '-near-factor', type: 'number', min: 0, step: 0.05, required: true,
+                    value: draft.nearFactor, onChange: event => change('nearFactor', event.target.value) })),
+                h('label', { htmlFor: id + '-far-threshold' }, '冷久了阈值（分钟）',
+                  h('input', { id: id + '-far-threshold', type: 'number', min: 0, step: 1, required: true,
+                    value: draft.farThresholdMinutes, onChange: event => change('farThresholdMinutes', event.target.value) })),
+                h('label', { htmlFor: id + '-far-factor' }, '冷久了时机因子',
+                  h('input', { id: id + '-far-factor', type: 'number', min: 0, step: 0.05, required: true,
+                    value: draft.farFactor, onChange: event => change('farFactor', event.target.value) }))),
+              h('small', null, '距上次交谈不足近阈值时提示少打扰，超过远阈值时鼓励主动分享。因子只写进唤醒提示，不改变唤醒概率。'),
+              Number(draft.nearThresholdMinutes) <= Number(draft.idleMinutes) && h('p', { role: 'status', className: 'error' },
+                `至少空闲 ${draft.idleMinutes} 分钟才会醒来。「刚聊过」阈值需要大于 ${draft.idleMinutes} 分钟才能生效。`),
+              h('div', { className: 'example' }, selected.length
+                ? `${byWorkspace ? '生效' : '绑定'} ${selected.length} 个${scopeLabel} · ${activeText}内每 ${draft.minMinutes || '…'}–${draft.maxMinutes || '…'} 分钟自然醒一次 · 刚聊完至少等 ${draft.idleMinutes || '…'} 分钟`
+                : `尚未选择${scopeLabel}，鲸时保持休眠。`)),
+            h('div', { className: 'actions' },
+              h('button', { className: 'primary', type: 'submit', disabled: !dirty || busy }, busy ? '保存中…' : '保存设置'),
+              h('button', { type: 'button', onClick: reset, disabled: busy }, '重新读取'),
+              h('span', { role: error ? 'alert' : 'status', className: 'status' + (error ? ' error' : '') },
+                error || notice || (dirty ? '有未保存的修改' : '当前设置已同步')))),
+          !snapshot.writable && h('p', { className: 'error', role: 'alert' }, '当前主机配置只读，无法保存。')));
+    }
+
+    return {
+      name: 'whaletime-settings',
+      inject: ['slots', 'configForms', 'sessions', 'workspaces'],
+      apply(ctx) {
+        const form = ctx.configForms.get('whaletime');
+        ctx.effect(() => {
+          const style = document.createElement('style'); style.textContent = css;
+          document.head.append(style); return () => style.remove();
+        });
+        ctx.slots.inject('settings.section', () => ctx.slots.register({
+          name: 'settings.section', id: 'whaletime', order: 87,
+          label: '鲸时', inject: () => ({ form, sessions: ctx.sessions, workspaces: ctx.workspaces }),
+        }, Settings));
+      },
+    };
+  },
+});

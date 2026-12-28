@@ -1,0 +1,25 @@
+{
+  "name": "dsh-whaletime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "files": ["src", "cordis.patch.yml", "README.md", "doc"],
+  "description": "鲸时：原会话自然醒、自主计划与活动记录",
+  "repository": { "type": "git", "url": "https://github.com/xingchen-c/dsh-whaletime.git" },
+  "exports": { ".": "./src/host.mjs", "./client": "./src/client/index.js", "./package.json": "./package.json" },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "inject": ["@deepseek-ai/dsh-client-ui-settings", "@deepseek-ai/dsh-api-session-controller", "@deepseek-ai/dsh-api-workspace-controller"]
+    }
+  },
+  "peerDependencies": { "@deepseek-ai/schemastery": "~3.20.1 || ~3.21.0", "@deepseek-ai/dsh-llm": "0.3.0-rc.4 || 0.4.0-rc.1" },
+  "devDependencies": {
+    "@deepseek-ai/dsh-agent-loop": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-session-data-persisted": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-session-persistence-jsonl": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-tool-registry-native": "0.4.0-rc.1"
+  },
+  "scripts": { "test": "node --test test/*.test.mjs" }
+}

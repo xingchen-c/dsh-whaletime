@@ -1,0 +1,506 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { fixture, rest, text, call, id, user } from './harness.mjs';
+import { minute } from '../src/time.mjs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const plan = (intent, afterMinutes) => call('whaletime_set', { intent, afterMinutes });
+const wakeMessages = app => app.agent().session.snapshotEvents()
+  .filter(e => e.type === 'user/message' && e.data.source.kind === 'schedule:whaletime').map(e => e.data);
+
+test('1 连续自然醒直接休息，原生静默收尾，不发工具提示或扣额度', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot();
+  app.script.push(rest('没事'), rest(), rest());
+  for (let i = 0; i < 3; i++) await app.step(30);
+  const { history, count } = read();
+  assert.equal(history.length, 3, JSON.stringify(history));
+  assert.equal(count, 0);
+  assert.deepEqual(app.wire, []);
+  assert.equal(app.calls.length, 3);
+  assert.equal(app.calls[2].messages.filter(m => m.source?.kind === 'whaletime:rest').length, 2);
+  for (const w of history) {
+    assert.equal(w.end.kind, 'completed', JSON.stringify(w));
+    assert.ok(w.rest);
+    assert.equal(w.generatedText, false);
+    assert.equal(w.activity, 'empty');
+    assert.equal(w.title, undefined);
+    assert.equal(w.timing.factor, 1);
+    assert.deepEqual(w.tools.map(t => t.name), ['whaletime_rest']);
+  }
+});
+
+test('2 正常回合创建计划，关闭整套宿主后同 ID 从 JSONL 冷恢复，改期、查看及取消', async t => {
+  const { boot, read, clock } = fixture(t);
+  const first = await boot();
+  first.script.push(plan('看看动画', 30), text('好'));
+  await first.chat('半小时后看看');
+  assert.ok(first.calls.every(r => !r.tools.some(t => t.name === 'whaletime_rest')));
+  const saved = read().plans[0];
+  assert.equal(saved.nextDueAt, clock.ms + 30 * minute);
+  assert.equal(first.agent().ctx.tools.get('whaletime_rest'), undefined);
+  const app = await boot({}, { cold: true });
+  assert.equal(app.agent(), undefined);
+  assert.equal(read().naturalAt, saved.nextDueAt);
+  app.script.push(call('whaletime_update', { id: saved.id, afterMinutes: 45 }), rest());
+  await app.step(30);
+  assert.equal(app.agent()?.id, id, JSON.stringify(read().history));
+  assert.match(wakeMessages(app)[0].content[0].text, /看看动画/);
+  assert.match(JSON.stringify(app.calls[0].messages), /半小时后看看/);
+  assert.equal(read().plans[0].nextDueAt, clock.ms + 45 * minute);
+  app.script.push(call('whaletime_list'), call('whaletime_cancel', { id: saved.id }), text('已取消'));
+  await app.chat('不用了');
+  assert.deepEqual(read().plans, []);
+  assert.equal(read().history.length, 1);
+});
+
+test('3 聊天中两计划和自然醒顺延，交谈结束后空闲十分钟只醒一次', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot({ idleMinutes: 10 });
+  const started = Promise.withResolvers(), done = Promise.withResolvers();
+  app.script.push(plan('第一件', 28), plan('第二件', 32), async () => {
+    started.resolve(); await done.promise; return text('继续聊天');
+  }, rest());
+  const chat = app.chat('聊聊天');
+  await started.promise;
+  await app.step(35);
+  assert.deepEqual(read().history, []);
+  done.resolve();
+  await chat;
+  await app.step(9);
+  assert.equal(wakeMessages(app).length, 0);
+  await app.step(1);
+  const [wake] = read().history;
+  assert.equal(wakeMessages(app).length, 1);
+  assert.deepEqual(wake.plans.map(p => p.intent), ['第一件', '第二件']);
+  assert.ok(wake.naturalAt);
+  assert.equal(wake.startedAt - wake.naturalAt, 15 * minute);
+  assert.deepEqual(read().plans, []);
+});
+
+test('4 静默做事后只留一行，保留实际日记、计划和原始事件', async t => {
+  const { boot, read, dir } = fixture(t);
+  const app = await boot();
+  const file = join(dir, 'diary.txt');
+  app.agent().ctx.tools.register({
+    name: 'offline_diary', description: '本地隔离日记', parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+    async execute() { writeFileSync(file, '小鲸鱼看见了月亮'); return '已写入月亮日记'; },
+  });
+  app.script.push(call('offline_diary'), plan('看看月亮', 10), rest('写完了'), rest());
+  await app.step(30);
+  assert.equal(readFileSync(file, 'utf8'), '小鲸鱼看见了月亮');
+  assert.equal(read().history[0].activity, 'silent-work');
+  assert.equal(read().history[0].rest.reason, '写完了');
+  assert.equal(read().history[0].title, '写完了');
+  assert.equal(read().plans[0].intent, '看看月亮');
+  assert.equal(app.calls.length, 3);
+  await app.step(10);
+  const messages = app.calls[3].messages;
+  assert.equal(read().history[0].folded, true);
+  assert.doesNotMatch(JSON.stringify(messages), /已写入月亮日记|offline_diary/);
+  assert.match(JSON.stringify(app.agent().session.snapshotEvents()), /已写入月亮日记/);
+  assert.match(messages.find(m => m.source?.kind === 'whaletime:rest').content[0].text, /^\[鲸时 .*\] 写完了$/);
+  assert.deepEqual(app.wire, []);
+  assert.equal(read().count, 0);
+});
+
+test('5 免打扰、冷却及当日上限写入唤醒提示；只有自主回合的可见正文计额度', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot({ quiet: '12:20-12:50', dailyLimit: 1, cooldownMinutes: 45 });
+
+  app.script.push(rest('免打扰'));
+  await app.step(30);
+  assert.match(wakeMessages(app).at(-1).content[0].text, /免打扰，当前不可主动联系.*whaletime_rest/);
+  assert.equal(read().history.at(-1).activity, 'empty');
+  assert.equal(read().count, 0);
+
+  app.script.push(text('第一次'));
+  await app.step(30);
+  let state = read();
+  assert.equal(state.history.at(-1).blocked, undefined);
+  assert.equal(state.count, 1);
+  assert.ok(state.history.at(-1).sentAt);
+  assert.equal(state.lastSentAt, state.history.at(-1).sentAt);
+
+  app.script.push(rest('冷却'));
+  await app.step(30);
+  assert.match(wakeMessages(app).at(-1).content[0].text, /搭话冷却/);
+  assert.equal(read().count, 1);
+
+  app.script.push(rest('满了'));
+  await app.step(30);
+  assert.match(wakeMessages(app).at(-1).content[0].text, /当日上限/);
+  assert.equal(read().count, 1);
+
+  app.script.push(text('用户回复'));
+  await app.chat('在吗');
+  assert.deepEqual(app.wire, ['第一次', '用户回复']);
+  assert.equal(read().count, 1);
+  assert.equal(read().history.length, 4);
+});
+
+test('6 同轮多段正文只计一次搭话，后续受限回合提示休息', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot({ dailyLimit: 1, cooldownMinutes: 0 });
+  app.script.push(call('whaletime_list', {}, '甲'), text('乙'));
+  await app.step(30);
+  assert.deepEqual(app.wire, ['甲', '乙']);
+  let state = read();
+  assert.equal(state.count, 1);
+  assert.equal(state.history.length, 1);
+  const [wake] = state.history;
+  assert.equal(wake.activity, 'text');
+  assert.ok(wake.sentAt);
+  assert.equal(wake.rest, undefined);
+  app.script.push(rest('满了'));
+  await app.step(30);
+  assert.match(wakeMessages(app).at(-1).content[0].text, /当日上限/);
+  assert.equal(read().count, 1);
+});
+
+test('无额外通道服务也可管理计划并自动唤醒；模型按提示用 rest 安静结束', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot();
+  app.script.push(plan('以后看', 15), text('好'), rest());
+  await app.chat('安排');
+  assert.ok(app.timer());
+  await app.step(15);
+  assert.equal(read().plans.length, 0);
+  assert.equal(read().history.length, 1);
+  assert.equal(read().history[0].activity, 'empty');
+  assert.equal(read().count, 0);
+  assert.deepEqual(app.wire, ['好']);
+});
+
+test('到期间隔落在合并窗口，不提前执行下一件；取消后重新安排定时器', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot();
+  app.script.push(plan('甲', 27), plan('乙', 31), plan('丙', 32), text('好'));
+  await app.chat('安排三件事');
+  await app.step(30);
+  assert.deepEqual(read().history, []);
+  app.script.push(call('whaletime_cancel', { id: read().plans[2].id }), text('好'), rest());
+  await app.chat('取消丙');
+  await app.step(1);
+  assert.deepEqual(read().history[0].plans.map(p => p.intent), ['甲', '乙']);
+});
+
+test('重启跳过已错过的自然醒和积压周期，过期单次带原时间，周期保留历史快照', async t => {
+  const { boot, read, clock } = fixture(t);
+  const first = await boot();
+  const start = clock.ms;
+  first.script.push(plan('过期单次', 10), call('whaletime_set', { intent: '周期', everyMinutes: 20 }), text('好'));
+  await first.chat('记录');
+  clock.ms += 75 * minute;
+  const app = await boot({}, { cold: true });
+  app.script.push(rest(), rest());
+  await app.step(0);
+  const [wake] = read().history;
+  assert.equal(wake.naturalAt, null);
+  assert.equal(wake.plans[0].nextDueAt, start + 10 * minute);
+  assert.equal(wake.startedAt, start + 75 * minute);
+  assert.match(wakeMessages(app)[0].content[0].text, /13:15:00.*\n原计划 2030-01-01 12:10:00/);
+  assert.equal(read().plans[0].nextDueAt, start + 80 * minute);
+  await app.step(5);
+  assert.equal(read().history[1].plans[0].nextDueAt, start + 80 * minute);
+  assert.equal(read().plans[0].nextDueAt, start + 100 * minute);
+});
+
+test('冷恢复不存在的会话记录原因、保留计划，不创建替代会话', async t => {
+  const { boot, read, dir, clock } = fixture(t);
+  const app = await boot({}, { cold: true });
+  const state = read();
+  state.plans.push({ id: 'old', nextDueAt: clock.ms, intent: '待恢复' });
+  writeFileSync(join(dir, `${id}.json`), JSON.stringify(state));
+  const next = await boot({}, { cold: true });
+  await next.step(0);
+  assert.equal(read().history[0].end.kind, 'restore-failed');
+  assert.ok(read().history[0].end.reason);
+  assert.equal(read().plans[0].intent, '待恢复');
+  assert.equal(next.ctx.agents.list().length, 0);
+  assert.equal(app.calls.length, 0);
+  await next.step(1);
+  assert.equal(next.timer().at - clock.ms, 2 * minute);
+  await next.step(2);
+  assert.equal(next.timer().at - clock.ms, 4 * minute);
+  assert.equal(read().history.length, 1);
+});
+
+test('静默折叠跨 JSONL 冷恢复，真人前文保留，旧唤醒与工具细节不再进入请求', async t => {
+  const { boot, read } = fixture(t);
+  const first = await boot();
+  first.script.push(text('好的'), { ...call('whaletime_rest', { title: '不用留下的空唤醒标题', reason: '不会带进下轮的理由' }),
+    reasoning: '离线思考标识' });
+  await first.chat('真人前文');
+  await first.step(30);
+  assert.equal(read().history[0].folded, true);
+  assert.match(JSON.stringify(first.agent().session.snapshotEvents()), /离线思考标识/);
+  assert.equal(read().history[0].title, undefined);
+  assert.equal(read().history[0].rest.title, undefined);
+  const second = await boot({}, { cold: true });
+  second.script.push(rest());
+  await second.step(30);
+  const messages = second.calls[0].messages;
+  assert.equal(messages.filter(m => m.source?.kind === 'schedule:whaletime').length, 1);
+  assert.equal(messages.filter(m => m.source?.kind === 'whaletime:rest').length, 1);
+  assert.match(JSON.stringify(messages), /真人前文/);
+  assert.doesNotMatch(JSON.stringify(messages), /不会带进下轮的理由|空唤醒标题|离线思考标识|call-2/);
+});
+
+test('发过正文或工具失败后 rest 保留现场，不为这两类回合写名头', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot();
+  app.script.push(call('whaletime_rest', { title: '说话后' }, '真人能看到这句'),
+    call('whaletime_cancel', { id: 'missing-plan' }), call('whaletime_rest', { title: '失败后' }), text('在'));
+  await app.step(30);
+  await app.step(30);
+  await app.chat('在吗');
+  assert.deepEqual(read().history.map(w => w.activity), ['text', 'tool-error']);
+  assert.ok(read().history.every(w => !w.title && !w.folded));
+  const raw = JSON.stringify(app.calls.at(-1).messages);
+  assert.match(raw, /真人能看到这句/);
+  assert.match(raw, /missing-plan/);
+});
+
+test('旧历史迁移一次，按条数倒读，展示搭话限制和正文状态并隐藏原始内容', async t => {
+  const { boot, read, dir, clock } = fixture(t);
+  await boot({}, { cold: true });
+  const file = join(dir, `${id}.json`);
+  const old = { ...read(), history: [{ startedAt: clock.ms, plans: [], activity: 'text', generatedText: true,
+    tools: [{ name: '不应回传'.repeat(3000) }], end: { kind: 'completed' } }] };
+  writeFileSync(file, JSON.stringify(old));
+  await boot({}, { cold: true });
+  const app = await boot({ dailyLimit: 0 });
+  assert.equal('history' in JSON.parse(readFileSync(file, 'utf8')), false);
+  app.script.push(rest(), call('whaletime_history', { limit: 2 }), text('看完了'));
+  await app.step(30);
+  await app.chat('查历史');
+  assert.equal(read().history.length, 2);
+  const result = JSON.parse(app.calls.at(-1).messages.at(-1).content[0].text);
+  assert.equal(result[0].restriction, '当日上限');
+  assert.equal(result[0].generatedText, false);
+  assert.equal(result[1].generatedText, true);
+  assert.equal(result[1].tools, undefined);
+});
+
+test('等待宿主活动检查时取消绑定，本次唤醒也停止', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot();
+  app.ctx.on('workspace/session-activity', async () => {
+    app.config.sessionIds = [];
+    app.ctx.emit('settings/document-updated', 'whaletime');
+    return [];
+  });
+  await app.step(30);
+  assert.equal(app.timer(), null);
+  assert.equal(app.calls.length, 0);
+  assert.deepEqual(read().history, []);
+});
+
+test('受限回合仍可改期并安静结束；提示写明原因且不输出正文', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot({ quiet: '12:20-08:00' });
+  app.script.push(call('whaletime_set', { intent: '安静看完', afterMinutes: 20 }), rest('看完了'));
+  await app.step(30);
+  const [wake] = read().history;
+  assert.match(wakeMessages(app)[0].content[0].text, /免打扰，当前不可主动联系/);
+  assert.deepEqual(wake.tools.map(t => t.name), ['whaletime_set', 'whaletime_rest']);
+  assert.equal(wake.activity, 'silent-work');
+  assert.equal(read().plans[0].intent, '安静看完');
+  assert.deepEqual(app.wire, []);
+  assert.equal(read().count, 0);
+});
+
+test('出站不拦截：模型违背受限提示时正文仍会发出并如实计为搭话', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot({ quiet: '12:20-12:50', dailyLimit: 0 });
+  app.script.push(text('违规'));
+  await app.step(30);
+  const [wake] = read().history;
+  assert.equal(wake.blocked, '免打扰');
+  assert.match(wakeMessages(app)[0].content[0].text, /不要输出给用户的正文/);
+  assert.deepEqual(app.wire, ['违规']);
+  assert.equal(read().count, 1);
+  assert.ok(wake.sentAt);
+});
+
+test('用户中途插入 next-step，立即回到正常对话，不能再用 rest', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot({ dailyLimit: 0 });
+  app.script.push(() => {
+    app.agent().steer(user('插一句'));
+    return call('whaletime_list');
+  }, () => {
+    assert.equal(app.agent().ctx.tools.get('whaletime_rest'), undefined);
+    return text('收到插话');
+  });
+  await app.step(30);
+  assert.deepEqual(app.wire, ['收到插话']);
+  assert.equal(read().history[0].activity, 'user-joined');
+  assert.equal(read().count, 0);
+});
+
+test('模型出错保留原因，不将失败当作空唤醒', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot();
+  app.script.push(() => { throw new Error('offline model error'); });
+  await app.step(30);
+  const [wake] = read().history;
+  assert.equal(wake.activity, 'failed');
+  assert.match(wake.end.reason, /offline model error/);
+  assert.equal(wake.sentAt, null);
+  assert.equal(read().count, 0);
+});
+
+test('宿主 job 运行时等待，只有未来 schedule 时可以醒来', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot();
+  let kind = 'job';
+  app.ctx.on('workspace/session-activity', async ({ sessionId }, next) => {
+    assert.equal(sessionId, id);
+    return [{ kind }, ...await next()];
+  });
+  app.script.push(rest());
+  await app.step(30);
+  assert.deepEqual(read().history, []);
+  kind = 'schedule';
+  await app.step(1);
+  assert.equal(read().history.length, 1);
+});
+
+test('用运行中实际落盘的检查点模拟崩溃：保留已发记录和意图，不自动重放', async t => {
+  const { boot, read, dir } = fixture(t);
+  const first = await boot();
+  let checkpoint;
+  first.script.push(plan('本次跟进', 30), text('好'), call('whaletime_list', {}, '已经发出'), () => {
+    checkpoint = read();
+    return rest();
+  });
+  await first.chat('安排');
+  await first.step(30);
+  assert.ok(checkpoint.running.sentAt);
+  assert.equal(checkpoint.count, 1);
+  renameSync(join(dir, `${id}.jsonl`), join(dir, 'after-checkpoint.jsonl'));
+  writeFileSync(join(dir, `${id}.json`), JSON.stringify(checkpoint));
+  const app = await boot({}, { cold: true });
+  await app.step(1);
+  const state = read();
+  assert.equal(state.history[0].end.kind, 'interrupted');
+  assert.equal(state.history[0].plans[0].intent, '本次跟进');
+  assert.equal(state.history[0].sentAt, checkpoint.running.sentAt);
+  assert.equal(state.count, 1);
+  assert.deepEqual(state.plans, []);
+  assert.deepEqual(app.calls, []);
+});
+
+test('按工作区生效：发现冷会话并按目录唤醒，新建会话自动纳入，目录外不生效', async t => {
+  const { boot, read, dir } = fixture(t);
+  const first = await boot();
+  first.script.push(text('在'));
+  await first.chat('在吗');
+  const header = first.agent().session.header;
+  const outside = { ...header, id: 'outside-ws', cwd: `${dir}-outside` };
+  const app = await boot({ scopeMode: 'workspaces', workspacePaths: [dir] }, { cold: true, sessions: [header, outside] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.agent(), undefined);
+  assert.ok(existsSync(join(dir, `${id}.json`)));
+  assert.equal(existsSync(join(dir, 'outside-ws.json')), false);
+  app.script.push(rest());
+  await app.step(30);
+  assert.equal(app.agent()?.id, id);
+  assert.equal(read().history.length, 1);
+  const inside = await app.ctx.agents.create({ sessionId: 'inside-ws', meta: { cwd: dir }, agentOptions: { provider: 'offline', model: 'offline' } });
+  const nested = await app.ctx.agents.create({ sessionId: 'nested-ws', meta: { cwd: join(dir, 'nested') }, agentOptions: { provider: 'offline', model: 'offline' } });
+  try {
+    assert.ok(existsSync(join(dir, 'inside-ws.json')));
+    assert.equal(existsSync(join(dir, 'nested-ws.json')), false);
+    app.script.push(text('好'));
+    inside.agent.followup(user('在吗'));
+    await inside.agent.whenIdle();
+    assert.ok(app.calls.at(-1).tools?.some(t => t.name === 'whaletime_set'));
+  } finally { await inside.dispose(); await nested.dispose(); }
+});
+
+test('不同会话不注册工具，下一本地日重置额度，发送状态跨重启保留', async t => {
+  const { boot, read, clock } = fixture(t);
+  const config = { quiet: '01:00-02:00', dailyLimit: 1, cooldownMinutes: 0 };
+  const first = await boot(config);
+  const handle = await first.ctx.agents.create({ sessionId: 'other', agentOptions: { provider: 'offline', model: 'offline' } });
+  try {
+    handle.agent.followup(user('你好'));
+    first.script.push(text('好'));
+    await handle.agent.whenIdle();
+    assert.ok(first.calls[0].tools?.every(t => !t.name.startsWith('whaletime_')) ?? true);
+  } finally { await handle.dispose(); }
+  first.script.push(text('第一次'));
+  await first.step(30);
+  const app = await boot(config, { cold: true });
+  app.script.push(rest('满了'), text('新的一天'));
+  await app.step(30);
+  assert.equal(read().history.at(-1).blocked, '当日上限');
+  assert.match(wakeMessages(app).at(-1).content[0].text, /当日上限/);
+  assert.deepEqual(app.wire, []);
+  clock.ms = Date.parse('2030-01-02T00:05:00Z');
+  await app.step(0);
+  assert.deepEqual(app.wire, ['新的一天']);
+  assert.equal(read().count, 1);
+});
+
+test('主动搭话时机因子：刚聊过更难开口，冷久了更想找用户', async t => {
+  {
+    const { boot, read } = fixture(t);
+    const app = await boot({ minMinutes: 10, maxMinutes: 10, nearThresholdMinutes: 20, nearFactor: 0.15 });
+    app.script.push(text('在'), rest('刚聊完'));
+    await app.chat('在吗');
+    await app.step(10);
+    const wake = read();
+    assert.equal(wake.history[0].timing.kind, 'near');
+    assert.equal(wake.history[0].timing.factor, 0.15);
+    assert.equal(wake.history[0].timing.minutes, 10);
+    const prompt = wakeMessages(app)[0].content[0].text;
+    assert.match(prompt, /主动搭话时机：刚聊过，更难开口（因子 0\.15，距用户上次说话约 10 分钟）。/);
+    assert.match(prompt, /刚聊过，更难开口：除非确有想主动分享的，否则优先安静结束。/);
+  }
+  {
+    const { boot, read } = fixture(t);
+    const app = await boot({ minMinutes: 120, maxMinutes: 120, farThresholdMinutes: 60, farFactor: 1.5 });
+    app.script.push(text('在'), rest('冷久了'));
+    await app.chat('在吗');
+    await app.step(120);
+    const wake = read();
+    assert.equal(wake.history[0].timing.kind, 'far');
+    assert.equal(wake.history[0].timing.factor, 1.5);
+    assert.equal(wake.history[0].timing.minutes, 120);
+    const prompt = wakeMessages(app)[0].content[0].text;
+    assert.match(prompt, /主动搭话时机：冷久了，更想找用户（因子 1\.5，距用户上次说话约 120 分钟）。/);
+    assert.match(prompt, /冷久了，更想找用户：可以更主动分享。/);
+  }
+});
+
+test('静默做事轮次用 rest.title 留名头，未提供时用 reason 或工具名兜底', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot();
+  app.agent().ctx.tools.register({
+    name: 'offline_diary', description: '本地隔离日记', parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+    async execute() { return '已写入'; },
+  });
+  app.script.push(call('offline_diary'), call('whaletime_rest', { title: '写完月亮日记', reason: '写完了' }),
+    call('offline_diary'), rest('安静看完'),
+    call('offline_diary'), rest());
+  await app.step(30);
+  let wake = read().history[0];
+  assert.equal(wake.activity, 'silent-work');
+  assert.equal(wake.title, '写完月亮日记');
+  assert.match(wakeMessages(app)[0].content[0].text, /title.*名头/);
+  await app.step(30);
+  wake = read().history[1];
+  assert.equal(wake.activity, 'silent-work');
+  assert.equal(wake.title, '安静看完');
+  await app.step(30);
+  wake = read().history[2];
+  assert.equal(wake.activity, 'silent-work');
+  assert.equal(wake.title, 'offline_diary');
+});
