@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { schedule, nextCheck } from './time.mjs';
+import { schedule } from './time.mjs';
+import { activitySummary } from './history.mjs';
 
 const text = { type: 'string' };
 const minutes = { type: 'integer', minimum: 1 };
@@ -49,23 +50,17 @@ export function planTools(agent, state, options) {
     return view(plan);
   }
   return [
-    tool('set', '给自己安排计划，at、afterMinutes、everyMinutes 三选一。', fields, ['intent'], agent, args => change(args, false)),
+    tool('set', '有具体的事想稍后跟进时，给未来的自己留一个安排，例如等更新或继续未完成的事。到点回到本会话再决定怎么做，不会自动发消息。at、afterMinutes、everyMinutes 三选一；已有安排用 update 改期。', fields, ['intent'], agent, args => change(args, false)),
     tool('update', '修改计划意图或重设时间（三种时间规则选一种）。', { id: text, ...fields }, ['id'], agent, args => change(args, true)),
     tool('list', '查看本会话计划、下次自然醒和预计检查时间。', {}, [], agent, () => ({
-      timezone: options.config.timezone, natural: options.time.local(state.naturalAt), check: options.time.local(nextCheck(state, options.config)),
+      timezone: options.config.timezone, ...options.scheduleView(),
       plans: state.plans.map(view),
     })),
     tool('history', '查看本会话最近的唤醒记录，最新在前。搭话限制不妨碍做事；生成正文不代表通道已送达。', {
       limit: { ...minutes, maximum: 20, description: '最近几条，默认 5，最多 20' },
     }, [], agent, ({ limit = 5 }) => {
       if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new Error('条数须为 1 到 20 的整数');
-      return options.history.recent(limit).map(w => ({
-        time: options.time.local(w.startedAt ?? w.checkedAt),
-        trigger: w.startedAt == null ? '恢复检查' : w.naturalAt ? (w.plans.length ? '自然醒和计划' : '自然醒') : '计划',
-        activity: w.activity ?? w.end.kind, title: w.activity === 'silent-work' ? w.title : undefined,
-        restriction: w.blocked, generatedText: w.generatedText, folded: w.folded,
-        reason: (w.rest?.reason || w.end.reason)?.slice(0, 120),
-      }));
+      return options.history.recent(limit).map(w => activitySummary(w, options.time.local));
     }),
     tool('cancel', '取消本会话指定计划。', { id: text }, ['id'], agent, ({ id }) => {
       const index = state.plans.findIndex(p => p.id === id);

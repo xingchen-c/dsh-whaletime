@@ -41,6 +41,19 @@ window.__ModuleLoader__.load({
       .whale-settings .session-option input { flex-shrink:0; margin-top:3px; }
       .whale-settings .session-option span { min-width:0; overflow-wrap:anywhere; }
       .whale-settings .session-option strong { font-weight:500; }
+      .whale-settings .recent { padding:14px 0; }
+      .whale-settings .recent button { padding:4px 10px; font-size:13px; }
+      .whale-settings .recent summary { cursor:pointer; color:var(--dsw-alias-brand-primary); font-size:13px; }
+      .whale-settings .activity { padding:10px 0; overflow-wrap:anywhere; font-size:13px; }
+      .whale-settings .activity + .activity { border-top:1px solid var(--dsw-alias-border-l1); }
+      .whale-settings .activity .heading { flex-wrap:wrap; gap:2px 12px; }
+      .whale-settings .activity time { font-variant-numeric:tabular-nums; }
+      .whale-settings .recent .session-list { padding:0 12px; max-height:340px; }
+      .whale-settings .filters { display:flex; flex-wrap:wrap; gap:8px; margin:10px 0; }
+      .whale-settings .filters label { flex:1 1 130px; min-width:0; }
+      .whale-settings .filters select, .whale-settings input[type=date] { display:block; width:100%; padding:6px; margin-top:4px; color:inherit; font:inherit; background:var(--dsw-alias-bg-base); border:1px solid var(--dsw-alias-border-l2); border-radius:6px; }
+      .whale-settings .recent .heading { flex-wrap:wrap; gap:6px 12px; }
+      .whale-settings .recent .heading strong { min-width:0; overflow-wrap:anywhere; }
       @media(max-width:540px) { .whale-settings .fields { grid-template-columns:1fr; gap:14px; } }
     `;
     const defaultActive = { start: '08:00', end: '23:00' };
@@ -68,6 +81,7 @@ window.__ModuleLoader__.load({
         activeStart: active.start, activeEnd: active.end,
         minMinutes: String(value.minMinutes ?? 60),
         maxMinutes: String(value.maxMinutes ?? 180),
+        rollEnabled: value.rollEnabled ?? false, wakeChance: String(value.wakeChance ?? 50), missBonus: String(value.missBonus ?? 10),
         idleMinutes: String(value.idleMinutes ?? 10),
         mergeMinutes: String(value.mergeMinutes ?? 5),
         quietStart: quiet.start, quietEnd: quiet.end,
@@ -79,6 +93,122 @@ window.__ModuleLoader__.load({
         farFactor: String(value.farFactor ?? 1.5),
       };
     };
+
+    const activityLabels = {
+      running: '进行中', empty: '安静休息', 'silent-work': '静默做事', text: '已生成正文',
+      'user-joined': '用户加入', 'tool-error': '工具失败', 'restore-failed': '恢复失败', failed: '未完成',
+      missed: '掷骰未中',
+    };
+
+    function sessionName(catalog, id) {
+      return `${catalog.byId[id]?.displayTitle || '未命名会话'} · ${id.replace(/^session-/, '').slice(0, 8)}`;
+    }
+
+    function useRows(url, revision) {
+      const [rows, setRows] = useState([]);
+      const [loading, setLoading] = useState(true);
+      const [failed, setFailed] = useState(false);
+      const [refresh, setRefresh] = useState(0);
+      useEffect(() => {
+        let active = true;
+        setLoading(true); setFailed(false);
+        fetch(url, { headers: { Accept: 'application/json' } })
+          .then(response => {
+            if (!response.ok) throw new Error(String(response.status));
+            return response.json();
+          })
+          .then(data => { if (active) setRows(data); })
+          .catch(() => { if (active) setFailed(true); })
+          .finally(() => { if (active) setLoading(false); });
+        return () => { active = false; };
+      }, [url, revision, refresh]);
+      return { rows, loading, failed, reload: () => setRefresh(n => n + 1) };
+    }
+
+    function Plans({ catalog, revision, workspace, writable, dice, timezone }) {
+      const { rows, loading, failed, reload } = useRows('/whaletime/plans', revision);
+      const [confirm, setConfirm] = useState(null);
+      const [busy, setBusy] = useState(false);
+      const [error, setError] = useState('');
+      const targets = rows.filter(row => row.natural);
+      const plans = rows.flatMap(row => row.plans.map(plan => ({ ...plan, sessionId: row.sessionId })))
+        .sort((a, b) => a.nextDueAt - b.nextDueAt);
+      async function cancel(key) {
+        setBusy(true); setError('');
+        try {
+          const response = await fetch(`/whaletime/plans?${key}`, { method: 'DELETE' });
+          if (response.status === 409) setError('计划已变化或正在执行，请核对最新列表。');
+          else if (!response.ok) throw new Error();
+          reload();
+        } catch { setError('取消失败，请刷新计划后重试。'); }
+        finally { setConfirm(null); setBusy(false); }
+      }
+      function item(plan) {
+        const { sessionId, id, nextDueAt } = plan;
+        const key = new URLSearchParams({ sessionId, id, nextDueAt }).toString();
+        return h('div', { className: 'activity', key },
+          h('div', { className: 'heading' }, h('strong', null, plan.intent),
+            plan.running ? h('small', null, '执行中') : writable && (confirm === key
+              ? h('div', { className: 'heading' },
+                h('button', { type: 'button', disabled: busy, onClick: () => setConfirm(null) }, '保留'),
+                h('button', { type: 'button', className: 'error', disabled: busy, onClick: () => cancel(key) }, '确认取消'))
+              : h('button', { type: 'button', disabled: busy, onClick: () => setConfirm(key) }, '取消计划'))),
+          h('small', null, `${plan.local} · ${sessionName(catalog, sessionId)}${plan.everyMinutes ? ` · 每 ${plan.everyMinutes} 分钟` : ' · 单次'}`));
+      }
+      return h('section', { className: 'recent', 'aria-label': '唤醒与计划' },
+        h('div', { className: 'heading' }, h('h3', null, '唤醒与计划'),
+          h('button', { type: 'button', disabled: loading || busy, onClick: () => { setError(''); setConfirm(null); reload(); } }, loading ? '读取中…' : '刷新计划')),
+        error && h('small', { role: 'alert', className: 'error' }, error),
+        failed ? h('small', { className: 'error', role: 'alert' }, '读取计划失败，请刷新重试。')
+          : !loading && h(React.Fragment, null,
+            targets.map(row => h('div', { key: row.sessionId, className: 'activity' },
+              h('div', { className: 'heading' }, h('strong', null, sessionName(catalog, row.sessionId)),
+                h('time', { title: timezone }, `${dice ? '下次掷骰' : '下次自然醒'} · ${row.natural}`)),
+              row.check && row.check !== row.natural && h('small', null, `预计检查 ${row.check}`))),
+            !targets.length && h('small', null, workspace && rows.length ? '等待工作区内首次真人交谈。' : '当前没有自然醒安排。'),
+            plans.length ? h('details', { open: true }, h('summary', null, `待执行计划（${plans.length}）`),
+              h('div', { className: 'session-list' }, plans.map(item))) : h('small', null, '暂无待执行计划。')));
+    }
+
+    function RecentActivity({ catalog, revision, timezone, covered }) {
+      const [sessionId, setSessionId] = useState('');
+      const [activity, setActivity] = useState('');
+      const [day, setDay] = useState('');
+      const filtered = sessionId || activity || day;
+      const query = filtered ? '?' + new URLSearchParams({ sessionId, activity, day }) : '';
+      const { rows, loading, failed, reload } = useRows('/whaletime/history' + query, revision);
+      function entry(row, index) {
+        const result = [row.trigger, activityLabels[row.activity] ?? row.activity, row.restriction,
+          row.folded === true ? '已折叠' : row.folded === false ? '未折叠' : null].filter(Boolean);
+        const timing = row.timing, roll = row.roll;
+        const info = [row.natural && `自然醒原定 ${row.natural}`, row.due?.length && `计划原定 ${row.due.join('、')}`,
+          timing && `${({ near: '刚聊过', normal: '平常', far: '冷久了' })[timing.kind]} ×${timing.factor}${timing.minutes == null ? '' : `（距交谈 ${Math.round(timing.minutes)} 分钟）`}`,
+          roll && `掷出 ${roll.value.toFixed(1)} / 命中线 ${roll.threshold.toFixed(1)}（加成 ${roll.bonus}）`].filter(Boolean);
+        return h('div', { className: 'activity', key: index },
+          h('div', { className: 'heading' }, h('strong', null, sessionName(catalog, row.sessionId)),
+            h('time', { className: 'muted', title: timezone }, row.time)),
+          h('div', null, result.join(' · ')),
+          info.length > 0 && h('small', null, info.join(' · ')),
+          (row.title || row.reason) && h('small', null, [...new Set([row.title, row.reason].filter(Boolean))].join(' · ')));
+      }
+      return h('section', { className: 'recent', 'aria-label': '最近触发' },
+        h('div', { className: 'heading' }, h('h3', null, '最近触发'),
+          h('button', { type: 'button', disabled: loading, onClick: reload }, loading ? '读取中…' : '刷新日志')),
+        h('details', null, h('summary', null, filtered ? '已筛选 · 最近 20 条' : '筛选记录'),
+          h('div', { className: 'filters' },
+            h('label', null, '会话', h('select', { value: sessionId, onChange: e => setSessionId(e.target.value) },
+              h('option', { value: '' }, '全部会话'), covered.map(row => h('option', { key: row.id, value: row.id }, sessionName(catalog, row.id))))),
+            h('label', null, `日期（${timezone ?? 'Asia/Shanghai'}）`, h('input', { type: 'date', value: day, onChange: e => setDay(e.target.value) })),
+            h('label', null, '活动', h('select', { value: activity, onChange: e => setActivity(e.target.value) },
+              h('option', { value: '' }, '全部活动'), Object.entries(activityLabels).map(([key, label]) => h('option', { key, value: key }, label))))),
+          filtered && h('button', { type: 'button', onClick: () => { setSessionId(''); setActivity(''); setDay(''); } }, '清除筛选')),
+        failed ? h('small', { className: 'error', role: 'alert' }, '读取日志失败，请刷新重试。')
+          : !loading && rows.length ? h(React.Fragment, null, entry(rows[0], 0),
+            rows.length > 1 && h('details', null,
+              h('summary', null, `更早的记录（${rows.length - 1}）`),
+              h('div', { className: 'session-list' }, rows.slice(1).map(entry))))
+            : !loading && h('small', null, filtered ? '没有符合条件的记录。' : '当前生效范围内还没有触发记录。'));
+    }
 
     function Settings({ form, sessions, workspaces }) {
       const snapshot = useSyncExternalStore(
@@ -124,11 +254,12 @@ window.__ModuleLoader__.load({
         try { Intl.DateTimeFormat('en-US', { timeZone: timezone }); }
         catch { setError('时区无效，请使用 IANA 时区名，例如 Asia/Shanghai。'); return; }
         const minMinutes = Number(draft.minMinutes), maxMinutes = Number(draft.maxMinutes);
+        const wakeChance = Number(draft.wakeChance), missBonus = Number(draft.missBonus);
         const idleMinutes = Number(draft.idleMinutes), mergeMinutes = Number(draft.mergeMinutes);
         const cooldownMinutes = Number(draft.cooldownMinutes), dailyLimit = Number(draft.dailyLimit);
         const nearThresholdMinutes = Number(draft.nearThresholdMinutes), farThresholdMinutes = Number(draft.farThresholdMinutes);
         const nearFactor = Number(draft.nearFactor), farFactor = Number(draft.farFactor);
-        const numbers = [minMinutes, maxMinutes, idleMinutes, mergeMinutes, cooldownMinutes, dailyLimit, nearThresholdMinutes, farThresholdMinutes];
+        const numbers = [minMinutes, maxMinutes, idleMinutes, mergeMinutes, cooldownMinutes, dailyLimit, nearThresholdMinutes, farThresholdMinutes, wakeChance, missBonus];
         if (!numbers.every(Number.isSafeInteger)) { setError('时间间隔和次数必须填写整数。'); return; }
         if (![nearFactor, farFactor].every(value => Number.isFinite(value) && value >= 0)) {
           setError('时机因子须为非负数。'); return;
@@ -136,6 +267,9 @@ window.__ModuleLoader__.load({
         const activeLength = windowLength(draft.activeStart, draft.activeEnd);
         if (minMinutes < 1 || maxMinutes < minMinutes) {
           setError('自然醒最短间隔至少为 1 分钟，且不能大于最长间隔。'); return;
+        }
+        if (wakeChance < 1 || wakeChance > 100 || missBonus < 0 || missBonus > 100) {
+          setError('基础概率为 1–100%，未中加成为 0–100 个百分点。'); return;
         }
         if (activeLength < 1440 && minMinutes >= activeLength) {
           setError(`最短自然醒间隔应小于活跃时段长度（${activeLength} 分钟）。`); return;
@@ -152,6 +286,7 @@ window.__ModuleLoader__.load({
         try {
           const accepted = await form.mutate(Object.entries({
             scopeMode: draft.scopeMode, sessionIds, workspacePaths, timezone, active, minMinutes, maxMinutes,
+            rollEnabled: draft.rollEnabled, wakeChance, missBonus,
             idleMinutes, mergeMinutes, quiet, cooldownMinutes, dailyLimit,
             nearThresholdMinutes, nearFactor, farThresholdMinutes, farFactor,
           }).map(([field, value]) => ({ op: 'set', path: [field], value })), revision);
@@ -197,6 +332,8 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'whale-settings' },
         h('h2', null, '鲸时'),
         h('p', { className: 'muted' }, '让原会话在合适的时候自然醒，也可以给自己安排计划。'),
+        h(Plans, { catalog, revision: snapshot.revision, workspace: savedWorkspace, writable: snapshot.writable, dice: saved.rollEnabled, timezone: saved.timezone }),
+        h(RecentActivity, { catalog, revision: snapshot.revision, timezone: saved.timezone, covered, key: snapshot.revision }),
         h('form', { onSubmit: save },
           h('fieldset', { disabled: busy || !snapshot.writable },
             h('section', null, h('h3', null, '生效范围'),
@@ -214,7 +351,7 @@ window.__ModuleLoader__.load({
                   h('input', { type: 'radio', name: id + '-scope', value, checked: draft.scopeMode === value,
                     onChange: () => { change('scopeMode', value); setSearch(''); } }), label))),
               h('p', { className: 'muted' }, byWorkspace
-                ? '对所选目录中现有和新建的会话生效，不含子目录，沿用那里的人设、记忆和工具；不选则保持休眠。'
+                ? '每个工作区只在最近与真人交谈的会话自然醒，共用冷却和每日额度。计划仍回到原会话。不含子目录。'
                 : '鲸时只唤醒下面勾选的原会话，沿用那里的人设、记忆和工具；不选则保持休眠。'),
               h('label', { htmlFor: id + '-search' }, `查找${scopeLabel}`,
                 h('input', { id: id + '-search', type: 'search', value: search, placeholder: byWorkspace ? '搜索工作区名称或路径' : '搜索会话名称或路径',
@@ -254,7 +391,15 @@ window.__ModuleLoader__.load({
                 h('label', { htmlFor: id + '-max' }, '最长间隔（分钟）',
                   h('input', { id: id + '-max', type: 'number', min: 1, step: 1, required: true,
                     value: draft.maxMinutes, onChange: event => change('maxMinutes', event.target.value) }))),
-              h('small', null, '每次自然醒后，会在最短与最长间隔之间随机安排下一次。')),
+              h('div', { className: 'scope-modes' }, h('label', null,
+                h('input', { type: 'checkbox', checked: draft.rollEnabled, onChange: e => change('rollEnabled', e.target.checked) }), '自然醒前掷骰')),
+              draft.rollEnabled ? h(React.Fragment, null,
+                h('small', null, '每次到点先在本地掷一次。未中时不调用模型，命中后加成清零。有到期计划时直接执行。'),
+                h('div', { className: 'fields' },
+                  h('label', null, '基础概率（%）', h('input', { type: 'number', min: 1, max: 100, required: true, value: draft.wakeChance, onChange: e => change('wakeChance', e.target.value) })),
+                  h('label', null, '每次未中加成（百分点）', h('input', { type: 'number', min: 0, max: 100, required: true, value: draft.missBonus, onChange: e => change('missBonus', e.target.value) }))),
+                h('small', null, `首次命中率：${[['刚聊过', draft.nearFactor], ['平常', 1], ['冷久了', draft.farFactor]].map(([label, factor]) => `${label} ${+Math.min(100, draft.wakeChance * factor).toFixed(2)}%`).join(' · ')}`))
+                : h('small', null, '在最短与最长间隔之间随机安排下一次自然醒。')),
             h('section', null,
               h('h3', null, '空闲与合并'),
               h('div', { className: 'fields' },
@@ -298,11 +443,11 @@ window.__ModuleLoader__.load({
                 h('label', { htmlFor: id + '-far-factor' }, '冷久了时机因子',
                   h('input', { id: id + '-far-factor', type: 'number', min: 0, step: 0.05, required: true,
                     value: draft.farFactor, onChange: event => change('farFactor', event.target.value) }))),
-              h('small', null, '距上次交谈不足近阈值时提示少打扰，超过远阈值时鼓励主动分享。因子只写进唤醒提示，不改变唤醒概率。'),
+              h('small', null, '距上次交谈不足近阈值时提示少打扰，超过远阈值时鼓励主动分享。' + (draft.rollEnabled ? '掷骰命中率为基础概率乘时机因子，再加连续未中加成，最高 100%。' : '因子仅用于唤醒提示。')),
               Number(draft.nearThresholdMinutes) <= Number(draft.idleMinutes) && h('p', { role: 'status', className: 'error' },
                 `至少空闲 ${draft.idleMinutes} 分钟才会醒来。「刚聊过」阈值需要大于 ${draft.idleMinutes} 分钟才能生效。`),
               h('div', { className: 'example' }, selected.length
-                ? `${byWorkspace ? '生效' : '绑定'} ${selected.length} 个${scopeLabel} · ${activeText}内每 ${draft.minMinutes || '…'}–${draft.maxMinutes || '…'} 分钟自然醒一次 · 刚聊完至少等 ${draft.idleMinutes || '…'} 分钟`
+                ? `${byWorkspace ? '生效' : '绑定'} ${selected.length} 个${scopeLabel} · ${activeText}内每 ${draft.minMinutes || '…'}–${draft.maxMinutes || '…'} 分钟${draft.rollEnabled ? '掷骰' : '自然醒'}一次 · 刚聊完至少等 ${draft.idleMinutes || '…'} 分钟`
                 : `尚未选择${scopeLabel}，鲸时保持休眠。`)),
             h('div', { className: 'actions' },
               h('button', { className: 'primary', type: 'submit', disabled: !dirty || busy }, busy ? '保存中…' : '保存设置'),

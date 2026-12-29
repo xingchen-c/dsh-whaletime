@@ -53,11 +53,11 @@ export function advance(plan, now) {
   plan.nextDueAt += (Math.floor((now - plan.nextDueAt) / period) + 1) * period;
 }
 
-export function nextCheck(state, config) {
-  const times = [state.naturalAt, ...state.plans.map(p => p.nextDueAt)];
+export function nextCheck(state, config, naturalAt = state.naturalAt, lastUserAt = state.lastUserAt) {
+  const times = [naturalAt, ...state.plans.map(p => p.nextDueAt)];
   const limit = Math.min(...times) + config.mergeMinutes * minute;
   const merged = Math.max(...times.filter(t => t <= limit));
-  return Math.max(merged, state.lastUserAt + config.idleMinutes * minute, state.retryAt);
+  return Math.max(merged, lastUserAt + config.idleMinutes * minute, state.retryAt);
 }
 
 export function schedule(args, now, timezone) {

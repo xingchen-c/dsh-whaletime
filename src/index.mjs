@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { advance, calendar, minute, nextCheck } from './time.mjs';
 import { restriction } from './delivery.mjs';
-import { activityLog } from './history.mjs';
+import { activityLog, recentActivities } from './history.mjs';
 import { planTools, restTool } from './tools.mjs';
 
 export const name = 'whaletime';
@@ -24,6 +24,9 @@ function settingsOf(config) {
     active: read('active') ?? '08:00-23:00',
     minMinutes: read('minMinutes') ?? 60,
     maxMinutes: read('maxMinutes') ?? 180,
+    rollEnabled: read('rollEnabled') ?? false,
+    wakeChance: read('wakeChance') ?? 50,
+    missBonus: read('missBonus') ?? 10,
     idleMinutes: read('idleMinutes') ?? 10,
     mergeMinutes: read('mergeMinutes') ?? 5,
     quiet: read('quiet') ?? '22:00-08:00',
@@ -55,7 +58,7 @@ export function apply(ctx, config) {
   mount(ctx, config);
 }
 
-// 只覆盖这次唤醒仍在模型上下文中的连续消息。原始日志由 DSH 保留。
+// 先验证整轮，再批量替换。宿主通知留在原来的位置，不能在 turn/end 后重放工具变更。
 function foldRest(session, wake, local) {
   const nodes = session.surface.nodes;
   const start = nodes.lastIndexOf(wake.startSeq);
@@ -64,17 +67,46 @@ function foldRest(session, wake, local) {
   const first = session.eventAt(seqs[0]);
   if (first?.data.id !== wake.messageId || first.data.source?.wakeId !== wake.wakeId) return false;
   const pending = new Map();
+  const replacements = [];
+  let segment = [wake.startSeq];
+  function replace(source, content) {
+    replacements.push(['user/message', createUserMessage({ source, content }), {
+      surfaceOp: { op: 'replace', startSeq: segment[0], endSeq: segment.at(-1) }, sourceEventSeqs: segment,
+    }]);
+    segment = [];
+  }
   let lastTool;
   for (const seq of seqs.slice(1)) {
     const event = session.eventAt(seq);
     if (event?.surfaceOp !== 'append') return false;
     const { type, data } = event;
-    // DSH 会在快照被替换后自动重新注入最新的运行时上下文。
-    if (type === 'user/message' && data.source.kind === 'runtime-context') continue;
+    if (type === 'user/message') {
+      const { kind, form } = data.source;
+      const snapshot = (kind === 'runtime-context' || kind === 'time-context') && form === 'snapshot';
+      if (kind === 'repeat-tool-reminder' && form === 'notice' && lastTool && !pending.size) {
+        // 只针对本轮已完成的工具调用，提醒随调用一起收起。
+        segment.push(seq);
+        continue;
+      }
+      const instructions = kind === 'agent-instructions' && form === 'instructions';
+      if (!(snapshot || instructions || (kind === 'skill-catalog' && form === 'catalog')) || pending.size) return false;
+      if (segment.length) {
+        // replace 需要留下一个节点。用紧邻的快照收掉前一段，避免给每一步都加一条摘要。
+        // 时间投影按来源更新采样时钟，保留原文时不能伪造一次新的采样。
+        segment.push(seq);
+        replace(kind === 'time-context' ? { ...data.source, kind: 'whaletime:time' } : data.source, data.content);
+      }
+      continue;
+    }
     if (data.turn !== wake.turn) return false;
-    // 普通对话切到自主回合时，宿主会为临时注册的 rest 追加工具变更通知。
-    if (type === 'developer/message' && data.message.source.kind === 'tool-registry'
-        && data.message.content.every(block => block.toolName === 'whaletime_rest')) continue;
+    if (type === 'developer/message' && data.message.source.kind === 'tool-registry') {
+      if (segment.length) {
+        if (!data.message.content.every(block => block.toolName === 'whaletime_rest')) return false;
+        segment.push(seq);
+      }
+      continue;
+    }
+    segment.push(seq);
     if (type === 'assistant/message') {
       for (const block of data.message.content) {
         if (block.type === 'tool-call') pending.set(block.id, block.name);
@@ -86,12 +118,10 @@ function foldRest(session, wake, local) {
       if (data.message.isError || !pending.delete(callId)) return false;
     } else return false;
   }
-  if (lastTool !== 'whaletime_rest' || pending.size) return false;
+  if (lastTool !== 'whaletime_rest' || pending.size || !segment.length) return false;
   const text = `[鲸时 ${local(wake.startedAt)}] ${wake.title ?? '安静休息'}`;
-  session.append('user/message', createUserMessage({
-    source: { kind: 'whaletime:rest', form: 'notice', summary: text },
-    content: [{ type: 'text', text }],
-  }), { surfaceOp: { op: 'replace', startSeq: wake.startSeq, endSeq: seqs.at(-1) }, sourceEventSeqs: seqs });
+  replace({ kind: 'whaletime:rest', form: 'notice', summary: text }, [{ type: 'text', text }]);
+  session.append(replacements);
   return true;
 }
 
@@ -105,15 +135,86 @@ export function mount(ctx, config, {
   const log = ctx.logger(name);
   const states = new Map(), agents = new Map(), owned = new Set(), checking = new Set();
   const known = new Map();
+  const workspaces = new Map();
   let timer, closed = false, discovering = false;
   const eligible = header => header.origin !== 'subagent' && header.origin !== 'side';
-  const file = id => join(directory, `${encodeURIComponent(id)}.json`);
+  const file = (id, folder = directory) => join(folder, `${encodeURIComponent(id)}.json`);
+  const workspaceDir = join(directory, 'workspaces');
 
   function persist(state) {
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const path = file(state.sessionId);
+    const folder = state.workspacePath ? workspaceDir : directory;
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    const path = file(state.workspacePath ?? state.sessionId, folder);
     writeFileSync(`${path}.tmp`, JSON.stringify(state, null, 2), { mode: 0o600 });
     renameSync(`${path}.tmp`, path);
+  }
+
+  function workspaceOf(state) {
+    if (settings.scopeMode === 'workspaces') return workspaces.get(known.get(state.sessionId)?.cwd);
+  }
+
+  function clockOf(state) {
+    return workspaceOf(state)?.clock ?? state;
+  }
+
+  function openWorkspace(workspacePath) {
+    let clock;
+    try {
+      clock = JSON.parse(readFileSync(file(workspacePath, workspaceDir), 'utf8'));
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      clock = { workspacePath, lastSentAt: 0, count: 0 };
+    }
+    if (!clock.naturalAt || clock.naturalAt < now() || !time.active(clock.naturalAt)) {
+      clock.naturalAt = time.nextNatural(now());
+    }
+    return { clock };
+  }
+
+  // 旧会话各自计数。升级时合并当天额度，归档会话不能返还已经用掉的额度。
+  function mergeUsage() {
+    if (settings.scopeMode !== 'workspaces') return;
+    const day = time.day(now());
+    const counts = new Map();
+    for (const state of states.values()) {
+      const { clock } = workspaceOf(state);
+      clock.lastSentAt = Math.max(clock.lastSentAt, state.lastSentAt);
+      if (state.day === day) counts.set(clock, (counts.get(clock) ?? 0) + state.count);
+    }
+    for (const { clock } of workspaces.values()) {
+      clock.count = Math.max(counts.get(clock) ?? 0, clock.day === day ? clock.count : 0);
+      clock.day = day;
+      persist(clock);
+    }
+  }
+
+  // 切换交谈会话只改变目标，不重抽时间。排序按真人发言，空闲等待按回合结束。
+  function selectTargets() {
+    if (settings.scopeMode !== 'workspaces') return;
+    for (const group of workspaces.values()) {
+      group.target = null;
+      group.lastUserAt = 0;
+    }
+    for (const state of states.values()) {
+      const group = workspaceOf(state);
+      const last = state.lastPromptAt ?? state.lastUserAt;
+      const previous = group.target?.lastPromptAt ?? group.target?.lastUserAt ?? 0;
+      if (last > previous) group.target = state;
+      group.lastUserAt = Math.max(group.lastUserAt, state.lastUserAt);
+    }
+  }
+
+  function scheduleOf(state) {
+    const group = workspaceOf(state);
+    const naturalAt = group && group.target !== state ? Infinity : clockOf(state).naturalAt;
+    const lastUserAt = group?.lastUserAt ?? state.lastUserAt;
+    return { naturalAt, lastUserAt, checkAt: nextCheck(state, settings, naturalAt, lastUserAt) };
+  }
+
+  function scheduleView(state) {
+    const { naturalAt, checkAt } = scheduleOf(state);
+    return { natural: Number.isFinite(naturalAt) ? time.local(naturalAt) : null,
+      check: Number.isFinite(checkAt) ? time.local(checkAt) : null };
   }
 
   function finish(state, reason, session) {
@@ -145,7 +246,11 @@ export function mount(ctx, config, {
         return !!plan.everyMinutes;
       });
       state.retryAt = 0;
-      state.naturalAt = time.nextNatural(end);
+      const clock = clockOf(state);
+      if (clock === state || wake.naturalAt) {
+        clock.naturalAt = time.nextNatural(end);
+        if (clock !== state) persist(clock);
+      }
     } else {
       state.retryAt = end + minute;
     }
@@ -167,7 +272,9 @@ export function mount(ctx, config, {
     delete state.history;
     if (state.running) finish(state, { kind: 'interrupted', reason: '宿主重启' });
     const start = now();
-    if (!state.naturalAt || state.naturalAt < start || !time.active(state.naturalAt)) state.naturalAt = time.nextNatural(start);
+    if (settings.scopeMode === 'sessions' && (!state.naturalAt || state.naturalAt < start || !time.active(state.naturalAt))) {
+      state.naturalAt = time.nextNatural(start);
+    }
     for (const plan of state.plans) {
       if (plan.everyMinutes && plan.nextDueAt < start) advance(plan, start - 1);
     }
@@ -180,6 +287,16 @@ export function mount(ctx, config, {
     load(sessionId);
     const agent = ctx.agents.get(sessionId);
     if (agent) attach(agent);
+    else if (settings.scopeMode === 'workspaces') {
+      const cache = ctx.get('sessionProjections')?.getProjectionsFromCache?.(known.get(sessionId), ['sessionListMetadata']);
+      const last = cache?.values.sessionListMetadata?.lastPromptAt;
+      const state = states.get(sessionId);
+      if (last > (state.lastPromptAt ?? state.lastUserAt)) {
+        state.lastPromptAt = last;
+        state.lastUserAt = Math.max(last, state.lastUserAt);
+        persist(state);
+      }
+    }
   }
 
   function remove(sessionId) {
@@ -202,9 +319,12 @@ export function mount(ctx, config, {
     return ctx.get('workspaceRegistry')?.archivedSessionIds?.includes(sessionId) ?? false;
   }
 
-  function syncScope() {
+  function syncScope(modeChanged = false) {
     const targets = new Set();
     if (settings.scopeMode === 'workspaces') {
+      for (const cwd of settings.workspacePaths) {
+        if (!workspaces.has(cwd)) workspaces.set(cwd, openWorkspace(cwd));
+      }
       for (const [sessionId, header] of known) {
         if (inScope(header) && !archived(sessionId)) targets.add(sessionId);
       }
@@ -215,14 +335,19 @@ export function mount(ctx, config, {
       }
     }
     for (const sessionId of [...states.keys()]) if (!targets.has(sessionId)) remove(sessionId);
+    for (const cwd of workspaces.keys()) {
+      if (settings.scopeMode !== 'workspaces' || !settings.workspacePaths.includes(cwd)) workspaces.delete(cwd);
+    }
     for (const sessionId of targets) add(sessionId);
     const start = now();
-    for (const state of states.values()) {
-      if (!state.naturalAt || !time.active(state.naturalAt)) {
+    const clocks = settings.scopeMode === 'workspaces' ? [...workspaces.values()].map(group => group.clock) : states.values();
+    for (const state of clocks) {
+      if (!state.naturalAt || !time.active(state.naturalAt) || (modeChanged && state.naturalAt < start)) {
         state.naturalAt = time.nextNatural(start);
         persist(state);
       }
     }
+    mergeUsage();
   }
 
   async function discover() {
@@ -255,10 +380,11 @@ export function mount(ctx, config, {
       log.warn('配置无效，保留原设置：%s', error.message);
       return;
     }
+    const modeChanged = settings.scopeMode !== next.scopeMode;
     settings = next;
     time = nextTime;
     for (const agent of ctx.agents.list()) known.set(agent.id, agent.session.header);
-    syncScope();
+    syncScope(modeChanged);
     arm();
     if (settings.scopeMode === 'workspaces') void discover();
   }
@@ -266,9 +392,10 @@ export function mount(ctx, config, {
   function arm() {
     clearTimer(timer);
     if (closed) return;
+    selectTargets();
     let next = Infinity;
     for (const state of states.values()) {
-      if (!checking.has(state)) next = Math.min(next, nextCheck(state, settings));
+      if (!checking.has(clockOf(state)) && !state.running) next = Math.min(next, scheduleOf(state).checkAt);
     }
     if (Number.isFinite(next)) timer = setTimer(tick, Math.min(2_147_483_647, Math.max(0, next - now())));
   }
@@ -276,12 +403,13 @@ export function mount(ctx, config, {
   function tick() {
     const jobs = [];
     for (const state of states.values()) {
-      if (!checking.has(state) && nextCheck(state, settings) <= now()) {
-        checking.add(state);
+      const clock = clockOf(state);
+      if (!checking.has(clock) && !state.running && scheduleOf(state).checkAt <= now()) {
+        checking.add(clock);
         jobs.push(check(state).catch(error => {
           log.warn('唤醒失败 session=%s %s', state.sessionId, error.message);
           state.retryAt = now() + minute;
-        }).finally(() => { checking.delete(state); arm(); }));
+        }).finally(() => { checking.delete(clock); arm(); }));
       }
     }
     arm();
@@ -319,7 +447,7 @@ export function mount(ctx, config, {
     const current = () => !closed && states.get(sessionId) === state && !archived(sessionId);
     if (archived(sessionId)) { remove(sessionId); return; }
     const activity = await ctx.waterfall('workspace/session-activity', { sessionId }, async () => []);
-    if (!current() || nextCheck(state, settings) > now()) return;
+    if (!current() || scheduleOf(state).checkAt > now()) return;
     // schedule 表示仍启用的任务定义，即使下次运行在明天；不能因此永久推迟。
     if (activity.some(item => item.kind !== 'schedule')) {
       state.retryAt = now() + 15_000;
@@ -344,21 +472,38 @@ export function mount(ctx, config, {
     if (agent.status === 'running') { state.retryAt = now() + 15_000; return; }
     // maintenance 也可能显示 idle，等它释放后再读队列、用户冷却和最新计划。
     await agent.whenIdle();
-    if (!current() || !inScope(agent.session.header) || nextCheck(state, settings) > now()) return;
+    if (!current() || !inScope(agent.session.header) || scheduleOf(state).checkAt > now()) return;
     if (ctx.agents.get(sessionId) !== agent || agent.status !== 'idle' || agent.inbox.nextTurn.length || agent.inbox.nextStep.some(human)) {
       state.retryAt = now() + 15_000;
       return;
     }
     const start = now();
-    if (state.naturalAt <= start && !time.active(start)) {
-      state.naturalAt = time.nextNatural(start);
-      persist(state);
+    const clock = clockOf(state);
+    const { naturalAt, lastUserAt } = scheduleOf(state);
+    if (naturalAt <= start && !time.active(start)) {
+      clock.naturalAt = time.nextNatural(start);
+      persist(clock);
     }
     const plans = state.plans.filter(p => p.nextDueAt <= start).map(p => ({ ...p })).sort((a, b) => a.nextDueAt - b.nextDueAt);
-    const natural = state.naturalAt <= start;
+    const natural = naturalAt <= start && time.active(start);
     if (!natural && !plans.length) return;
-    const blocked = restriction(state, settings, time, start);
-    const timing = timingOf(state, settings, start);
+    const blocked = restriction(clock, settings, time, start);
+    const timing = timingOf({ lastUserAt }, settings, start);
+    let roll;
+    if (settings.rollEnabled && !plans.length) {
+      const bonus = (clock.misses ?? 0) * settings.missBonus;
+      const threshold = Math.min(100, settings.wakeChance * timing.factor + bonus);
+      roll = { value: random() * 100, threshold, bonus };
+      if (roll.value >= threshold) {
+        clock.misses = (clock.misses ?? 0) + 1;
+        clock.naturalAt = time.nextNatural(start);
+        persist(clock);
+        activityLog(directory, sessionId).append({ checkedAt: start, naturalAt, timing, roll, activity: 'missed' });
+        return;
+      }
+      clock.misses = 0;
+      if (clock !== state) persist(clock);
+    }
     const timingText = `${timing.label}（因子 ${timing.factor}${timing.minutes == null ? '' : `，距用户上次说话约 ${Math.floor(timing.minutes)} 分钟`}）`;
     const timingAdvice = timing.kind === 'near'
       ? '刚聊过，更难开口：除非确有想主动分享的，否则优先安静结束。'
@@ -372,14 +517,14 @@ export function mount(ctx, config, {
         ? `${blocked}，当前不可主动联系。不要输出给用户的正文；可照常做事，无需继续处理时调用 whaletime_rest 安静结束。`
         : `当前可以主动联系。${timingAdvice}想分享就输出正文；无需汇报时不要输出正文，直接调用 whaletime_rest 安静结束。`,
       '仅做过事且未发言时用 title 留一句简短名头，供后续自己查看；直接休息不填。',
-      '可按现状继续、改期或放弃。',
+      '如果有具体的事值得稍后再看（等结果、继续没做完的事），可用 whaletime_set 给自己留个时间和意图。已有计划可用 whaletime_list 查看、whaletime_update 改期。没有牵挂就休息，不必安排任务。',
     ].join('\n');
     const message = createUserMessage({
       source: { kind: sourceKind, wakeId, form: 'notice', summary: '鲸时 · 系统唤醒' },
       content: [{ type: 'text', text }],
     });
     state.running = {
-      wakeId, messageId: message.id, startedAt: start, naturalAt: natural ? state.naturalAt : null,
+      wakeId, messageId: message.id, startedAt: start, naturalAt: natural ? naturalAt : null, roll,
       plans, blocked, timing: { factor: timing.factor, kind: timing.kind, minutes: timing.minutes == null ? null : Math.round(timing.minutes * 10) / 10 },
       tools: [], generatedText: false, sentAt: null,
     };
@@ -403,7 +548,7 @@ export function mount(ctx, config, {
     const history = activityLog(directory, agent.id);
     const tools = planTools(agent, state, {
       get config() { return settings; }, get time() { return time; }, now,
-      history,
+      history, scheduleView: () => scheduleView(state),
       save() { persist(state); arm(); },
     });
     agents.set(agent, { dispose: tools.map(t => agent.ctx.tools.register(t)) });
@@ -415,7 +560,9 @@ export function mount(ctx, config, {
     for (const event of agent.session.snapshotEvents().toReversed()) {
       if (event.type === 'turn/end') end = event.time;
       if (event.type === 'user/message' && human(event.data)) {
+        state.lastPromptAt = Math.max(state.lastPromptAt ?? state.lastUserAt, event.time);
         state.lastUserAt = Math.max(state.lastUserAt, end ?? event.time);
+        persist(state);
         break;
       }
     }
@@ -440,7 +587,7 @@ export function mount(ctx, config, {
   ctx.on('agent/created', ({ agent }) => {
     known.set(agent.id, agent.session.header);
     if (!inScope(agent.session.header) || archived(agent.id)) return;
-    if (!states.has(agent.id)) { add(agent.id); arm(); }
+    if (!states.has(agent.id)) add(agent.id);
     const state = states.get(agent.id);
     if (state.restoreFailures) {
       delete state.restoreFailures;
@@ -449,11 +596,12 @@ export function mount(ctx, config, {
       arm();
     }
     attach(agent);
+    arm();
   }, global);
   ctx.on('agent/disposed', ({ agent }) => detach(agent), global);
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
     const state = states.get(agent.id);
-    if (state && human(message)) { state.lastUserAt = now(); arm(); }
+    if (state && human(message)) { state.lastPromptAt = state.lastUserAt = now(); arm(); }
   }, global);
   // claimed 在 ToolStep.capture 之前；等 user/message 才注册，第一步将看不到 rest。
   ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
@@ -511,10 +659,13 @@ export function mount(ctx, config, {
       wake.generatedText = true;
       if (wake.sentAt != null) { persist(state); return; }
       wake.sentAt = now();
-      state.lastSentAt = wake.sentAt;
       const day = time.day(wake.sentAt);
-      state.count = state.day === day ? state.count + 1 : 1;
-      state.day = day;
+      for (const account of new Set([state, clockOf(state)])) {
+        account.lastSentAt = wake.sentAt;
+        account.count = account.day === day ? account.count + 1 : 1;
+        account.day = day;
+        if (account !== state) persist(account);
+      }
     }
     else if (type === 'tool/call') wake.tools.push({ name: data.name, callId: data.callId });
     else if (type === 'tool/result') {
@@ -528,6 +679,60 @@ export function mount(ctx, config, {
   arm();
   ctx.inject(['sessionQuery'], child => {
     child.effect(() => { void discover(); });
+  });
+  ctx.inject(['webServer'], child => {
+    child.effect(() => child.webServer.register({
+      kind: 'exact', path: '/whaletime/history', auth: 'required',
+      handler(req, res) {
+        res.setHeader('Cache-Control', 'no-store');
+        if (req.method !== 'GET') {
+          res.statusCode = 405;
+          res.setHeader('Allow', 'GET');
+          return res.end();
+        }
+        const params = new URL(req.url, 'http://localhost').searchParams;
+        const rows = recentActivities(directory, states.values(), time.local, {
+          sessionId: params.get('sessionId'), day: params.get('day'), activity: params.get('activity'),
+        });
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.end(JSON.stringify(rows));
+      },
+    }));
+    child.effect(() => child.webServer.register({
+      kind: 'exact', path: '/whaletime/plans', auth: 'required',
+      handler(req, res) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        if (req.method === 'GET') {
+          const rows = [...states.values()].map(state => ({
+            sessionId: state.sessionId, ...scheduleView(state),
+            plans: state.plans.map(({ id, intent, nextDueAt, everyMinutes }) => ({
+              id, intent, nextDueAt, everyMinutes, local: time.local(nextDueAt),
+              running: !!state.running?.plans.some(p => p.id === id && p.nextDueAt === nextDueAt),
+            })),
+          }));
+          return res.end(JSON.stringify(rows));
+        }
+        if (req.method !== 'DELETE') {
+          res.statusCode = 405;
+          res.setHeader('Allow', 'GET, DELETE');
+          return res.end();
+        }
+        const params = new URL(req.url, 'http://localhost').searchParams;
+        const state = states.get(params.get('sessionId'));
+        const same = p => p.id === params.get('id') && p.nextDueAt === Number(params.get('nextDueAt'));
+        const plan = state?.plans.find(same);
+        if (!plan || archived(state.sessionId) || state.running?.plans.some(same)) {
+          res.statusCode = 409;
+          return res.end();
+        }
+        state.plans.splice(state.plans.indexOf(plan), 1);
+        persist(state);
+        arm();
+        res.statusCode = 204;
+        res.end();
+      },
+    }));
   });
 
   ctx.effect(() => async () => {

@@ -30,7 +30,7 @@ export function fixture(t) {
     return state;
   };
 
-  async function boot(options = {}, { cold = false, sessions = [], beforeLoop } = {}) {
+  async function boot(options = {}, { cold = false, sessions = [], beforeLoop, random } = {}) {
     await current?.close();
     const ctx = new Context(), fibers = [], errors = [], script = [], calls = [], wire = [], pending = [];
     let timer, agent, handle;
@@ -91,7 +91,7 @@ export function fixture(t) {
       for (const b of data.message.content.filter(b => b.type === 'text')) pending.push(channel.send(b.text));
     }, global);
     await plugin({ name: 'test-whaletime', inject, apply(c) {
-      mount(c, config, { directory: dir, now: () => clock.ms,
+      mount(c, config, { directory: dir, now: () => clock.ms, random,
         setTimer(fn, ms) { timer = { fn, at: clock.ms + ms }; return timer; },
         clearTimer(key) { if (key === timer) timer = null; },
       });

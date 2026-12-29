@@ -53,7 +53,8 @@ try {
   assert.equal(before.value.timezone, 'UTC');
   assert.equal(before.value.dailyLimit, 2);
   assert.deepEqual(Object.keys(new z(before.schema).dict).sort(),
-    ['active', 'cooldownMinutes', 'dailyLimit', 'farFactor', 'farThresholdMinutes', 'idleMinutes', 'maxMinutes', 'mergeMinutes', 'minMinutes', 'nearFactor', 'nearThresholdMinutes', 'quiet', 'scopeMode', 'sessionIds', 'timezone', 'workspacePaths']);
+    ['active', 'cooldownMinutes', 'dailyLimit', 'farFactor', 'farThresholdMinutes', 'idleMinutes', 'maxMinutes', 'mergeMinutes', 'minMinutes', 'missBonus', 'nearFactor', 'nearThresholdMinutes', 'quiet', 'rollEnabled', 'scopeMode', 'sessionIds', 'timezone', 'wakeChance', 'workspacePaths']);
+  assert.equal(before.value.rollEnabled, false);
   assert.equal(before.value.nearThresholdMinutes, 20);
   assert.equal(before.value.nearFactor, 0.15);
   assert.equal(before.value.farThresholdMinutes, 360);
@@ -66,6 +67,9 @@ try {
     { op: 'set', path: ['active'], value: '09:00-18:00' },
     { op: 'set', path: ['minMinutes'], value: 20 },
     { op: 'set', path: ['maxMinutes'], value: 80 },
+    { op: 'set', path: ['rollEnabled'], value: true },
+    { op: 'set', path: ['wakeChance'], value: 40 },
+    { op: 'set', path: ['missBonus'], value: 15 },
     { op: 'set', path: ['idleMinutes'], value: 15 },
     { op: 'set', path: ['mergeMinutes'], value: 6 },
     { op: 'set', path: ['quiet'], value: '23:00-07:00' },
@@ -110,6 +114,9 @@ try {
   assert.equal(restored.value.active, '09:00-18:00');
   assert.equal(restored.value.minMinutes, 20);
   assert.equal(restored.value.maxMinutes, 80);
+  assert.equal(restored.value.rollEnabled, true);
+  assert.equal(restored.value.wakeChance, 40);
+  assert.equal(restored.value.missBonus, 15);
   assert.equal(restored.value.idleMinutes, 15);
   assert.equal(restored.value.mergeMinutes, 6);
   assert.equal(restored.value.quiet, '23:00-07:00');

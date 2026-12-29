@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { fixture, rest, text, call, id, user } from './harness.mjs';
 import { minute } from '../src/time.mjs';
+import { activityLog, recentActivities } from '../src/history.mjs';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -249,6 +251,112 @@ test('静默折叠跨 JSONL 冷恢复，真人前文保留，旧唤醒与工具�
   assert.doesNotMatch(JSON.stringify(messages), /不会带进下轮的理由|空唤醒标题|离线思考标识|call-2/);
 });
 
+test('技能、时间和工具变更穿插静默活动，冷恢复后保留宿主通知和一条活动记录', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot();
+  app.script.push(text('好'));
+  await app.chat('真人消息');
+  app.agent().ctx.tools.register({
+    name: 'offline_work', description: '离线任务', parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_, value) => [{ type: 'text', text: value }] },
+    async execute() { return '工作明细'; },
+  });
+  app.ctx.on('agent/pre-step', async ({ step }, next) => {
+    const decision = await next();
+    const snapshot = (kind, body, form = 'snapshot') => createUserMessage({
+      source: { kind, form }, content: [{ type: 'text', text: body }],
+    });
+    return { ...decision, messages: [...decision.messages,
+      ...(step === 1 ? [snapshot('skill-catalog', '技能清单', 'catalog')] : []),
+      snapshot('time-context', `采样时间${step}`)] };
+  }, { global: true });
+  app.script.push({ ...call('offline_work'), reasoning: '思考明细' }, call('whaletime_rest', { title: '完成工作' }));
+  await app.step(30);
+  assert.equal(read().history[0].folded, true);
+  const session = app.agent().session;
+  const events = session.snapshotEvents();
+  const changes = events.find(e => e.type === 'developer/message' && e.data.message.content.some(b => b.toolName === 'offline_work'));
+  assert.ok(session.surface.nodes.includes(changes.seq));
+  assert.equal(events.filter(e => e.data?.source?.kind === 'time-context').length, 2);
+  const next = await boot({}, { cold: true });
+  next.script.push(rest());
+  await next.step(30);
+  const messages = next.calls[0].messages;
+  assert.equal(messages.filter(m => m.source?.kind === 'whaletime:rest').length, 1);
+  assert.equal(messages.filter(m => m.source?.kind === 'schedule:whaletime').length, 1);
+  const body = JSON.stringify(messages);
+  assert.match(body, /真人消息.*技能清单.*采样时间1.*采样时间2.*完成工作/);
+  assert.deepEqual(next.agent().session.deriveMessages().find(m => m.id === changes.data.message.id), changes.data.message);
+  assert.doesNotMatch(body, /思考明细|工作明细/);
+});
+
+test('静默折叠保留工作区指令，收起本轮重复工具提醒，下一次请求只含一个活动名头', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot();
+  app.script.push(text('收到'));
+  await app.chat('真人消息');
+  const remove = app.ctx.on('agent/pre-step', async ({ step }, next) => {
+    const decision = await next();
+    const source = step === 1 ? { kind: 'agent-instructions', form: 'instructions', changes: [] }
+      : { kind: 'repeat-tool-reminder', form: 'notice' };
+    const message = createUserMessage({ source, content: [{ type: 'text', text: step === 1 ? '工作区指令' : '本轮重复提醒' }] });
+    return { ...decision, messages: [...decision.messages, message] };
+  }, { global: true });
+  app.script.push(call('whaletime_list'), call('whaletime_rest', { title: '核对过计划' }));
+  await app.step(30);
+  remove();
+  assert.equal(read().history[0].folded, true);
+  const cold = await boot({}, { cold: true });
+  cold.script.push(rest());
+  await cold.step(30);
+  const messages = cold.calls[0].messages;
+  assert.equal(messages.filter(m => m.source?.kind === 'whaletime:rest').length, 1);
+  assert.match(JSON.stringify(messages), /真人消息.*工作区指令.*核对过计划/);
+  assert.doesNotMatch(JSON.stringify(messages), /本轮重复提醒/);
+});
+
+test('连续两次 rest 间的宿主重复提醒随本轮折叠', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot();
+  let first = true;
+  app.ctx.on('tools/post-execute', async (exec, result, next) => {
+    const decision = await next();
+    if (first && exec.name === 'whaletime_rest') {
+      first = false;
+      const reminder = createUserMessage({ source: { kind: 'repeat-tool-reminder', form: 'notice', summary: 'whaletime_rest × 3' },
+        content: [{ type: 'text', text: '工具重复提醒' }] });
+      return { ...decision, additionalContexts: [reminder] };
+    }
+    return decision;
+  }, { global: true });
+  app.script.push(rest(), rest());
+  await app.step(30);
+  assert.equal(app.calls.length, 2);
+  assert.equal(read().history[0].folded, true);
+  const messages = app.agent().session.deriveMessages();
+  assert.equal(messages.filter(m => m.source?.kind === 'whaletime:rest').length, 1);
+  assert.doesNotMatch(JSON.stringify(messages), /工具重复提醒/);
+});
+
+test('宿主快照后出现未知通知时整轮不改写', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot();
+  app.ctx.on('agent/pre-step', async (_, next) => {
+    const decision = await next();
+    const extra = ['time-context', 'other'].map(kind => createUserMessage({
+      source: { kind, form: 'snapshot' }, content: [{ type: 'text', text: kind }],
+    }));
+    return { ...decision, messages: [...decision.messages, ...extra] };
+  }, { global: true });
+  app.script.push(rest());
+  await app.step(30);
+  assert.equal(read().history[0].folded, false);
+  const messages = app.agent().session.deriveMessages();
+  assert.ok(messages.some(m => m.source?.kind === 'schedule:whaletime'));
+  assert.ok(messages.some(m => m.source?.kind === 'other'));
+  assert.ok(!messages.some(m => m.source?.kind === 'whaletime:rest'));
+});
+
 test('发过正文或工具失败后 rest 保留现场，不为这两类回合写名头', async t => {
   const { boot, read } = fixture(t);
   const app = await boot();
@@ -283,6 +391,24 @@ test('旧历史迁移一次，按条数倒读，展示搭话限制和正文状�
   assert.equal(result[0].generatedText, false);
   assert.equal(result[1].generatedText, true);
   assert.equal(result[1].tools, undefined);
+});
+
+test('最近触发只汇总生效会话，按时间取前 20 条，保留执行中与恢复失败，不返回计划正文', t => {
+  const { dir } = fixture(t);
+  const log = activityLog(dir, id);
+  for (let i = 1; i <= 25; i++) log.append({ startedAt: i, plans: [{ intent: '私有计划' }], activity: 'empty' });
+  activityLog(dir, 'other').append({ checkedAt: 26, end: { kind: 'restore-failed', reason: '恢复失败原因' } });
+  activityLog(dir, 'disabled').append({ checkedAt: 28, end: { kind: 'restore-failed' } });
+  const states = [{ sessionId: id, running: { startedAt: 27, naturalAt: 27, plans: [] } }, { sessionId: 'other' }];
+  const rows = recentActivities(dir, states, String);
+  assert.equal(rows.length, 20);
+  assert.equal(rows[0].activity, 'running');
+  assert.equal(rows[0].trigger, '自然醒');
+  assert.equal(rows[1].sessionId, 'other');
+  assert.equal(rows[1].reason, '恢复失败原因');
+  assert.equal(rows.at(-1).time, '8');
+  assert.doesNotMatch(JSON.stringify(rows), /私有计划|disabled/);
+  assert.deepEqual(recentActivities(dir, states, String, { sessionId: id, activity: 'empty', day: '4' }).map(r => r.time), ['4']);
 });
 
 test('等待宿主活动检查时取消绑定，本次唤醒也停止', async t => {
@@ -421,6 +547,94 @@ test('按工作区生效：发现冷会话并按目录唤醒，新建会话自�
     await inside.agent.whenIdle();
     assert.ok(app.calls.at(-1).tools?.some(t => t.name === 'whaletime_set'));
   } finally { await inside.dispose(); await nested.dispose(); }
+});
+
+test('六份旧调度合为一个工作区时钟，重启沿用时间、每日次数和未中加成', async t => {
+  const { boot, dir, read, clock } = fixture(t);
+  const first = await boot();
+  first.script.push(text('在'));
+  await first.chat('真人交谈');
+  const header = first.agent().session.header;
+  const sessions = [header];
+  for (let i = 1; i < 6; i++) {
+    const sessionId = `old-${i}`;
+    sessions.push({ ...header, id: sessionId });
+    writeFileSync(join(dir, `${sessionId}.json`), JSON.stringify({ ...read(), sessionId,
+      naturalAt: clock.ms + i * minute, lastUserAt: i <= 3 ? clock.ms - i * minute : 0,
+      lastPromptAt: undefined, count: 1, day: '2030-01-01', lastSentAt: clock.ms - 2 * minute }));
+  }
+  const config = { scopeMode: 'workspaces', workspacePaths: [dir], dailyLimit: 5, cooldownMinutes: 0, rollEnabled: true };
+  const options = { cold: true, sessions, random: () => 0.55 };
+  const app = await boot(config, options);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(app.timer().at, clock.ms + 30 * minute);
+  await app.step(30);
+  assert.equal(app.calls.length, 0);
+  assert.equal(read().history[0].activity, 'missed');
+  const due = app.timer().at;
+  await app.step(12);
+  const after = await boot(config, options);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(after.timer().at, due);
+  after.script.push(rest());
+  await after.step(18);
+  assert.equal(after.calls.length, 1);
+  assert.equal(read().history[1].roll.bonus, 10);
+  assert.equal(read().history[1].blocked, '当日上限');
+  assert.equal(after.timer().at, clock.ms + 30 * minute);
+  for (const { id } of sessions.slice(1)) assert.equal(existsSync(join(dir, `${id}.jsonl`)), false);
+});
+
+test('工作区只醒最近真人会话，切换继承时间、冷却和额度，旧计划仍回原会话', async t => {
+  const { boot, dir, read } = fixture(t);
+  const app = await boot({ scopeMode: 'workspaces', workspacePaths: [dir], dailyLimit: 1, cooldownMinutes: 15, mergeMinutes: 0 });
+  const other = await app.ctx.agents.create({ sessionId: 'second', meta: { cwd: dir }, agentOptions: { provider: 'offline', model: 'offline' } });
+  try {
+    assert.equal(app.timer(), null);
+    app.script.push(plan('旧安排', 35), text('好'));
+    await app.chat('稍后看');
+    const due = app.timer().at;
+    await app.step(10);
+    app.script.push(text('好'));
+    other.agent.followup(user('换这里聊'));
+    await other.agent.whenIdle();
+    assert.equal(app.timer().at, due);
+    app.script.push(text('想起来了'));
+    await app.step(20);
+    assert.equal(read().history.length, 0);
+    assert.equal(app.calls.length, 4);
+    app.script.push(rest());
+    await app.step(5);
+    assert.equal(read().history[0].blocked, '搭话冷却');
+    assert.equal(read().history[0].plans[0].intent, '旧安排');
+    assert.equal(read().history[0].naturalAt, null);
+    app.script.push(text('好'), rest());
+    await app.chat('又回来了');
+    await app.step(25);
+    assert.equal(read().history[1].blocked, '当日上限');
+    assert.equal(app.calls.length, 7);
+  } finally { await other.dispose(); }
+});
+
+test('掷骰未中不调用模型，重启保留加成，命中后清零，到期计划不掷骰', async t => {
+  const { boot, read } = fixture(t);
+  const config = { rollEnabled: true, wakeChance: 50, missBonus: 10 };
+  const first = await boot(config, { random: () => 0.55 });
+  first.script.push(text('好'));
+  await first.chat('在吗');
+  await first.step(30);
+  assert.equal(first.calls.length, 1);
+  assert.equal(read().history[0].activity, 'missed');
+  const app = await boot(config, { cold: true, random: () => 0.55 });
+  app.script.push(rest());
+  await app.step(30);
+  assert.equal(read().history[1].roll.threshold, 60);
+  assert.equal(read().misses, 0);
+  app.script.push(plan('等更新', 30), text('好'), rest());
+  await app.chat('看一下');
+  await app.step(30);
+  assert.equal(read().history[2].roll, undefined);
+  assert.equal(read().history[2].plans[0].intent, '等更新');
 });
 
 test('不同会话不注册工具，下一本地日重置额度，发送状态跨重启保留', async t => {
