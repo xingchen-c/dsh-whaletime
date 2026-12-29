@@ -80,6 +80,7 @@ export function fixture(t) {
           yield { type: 'tool-call-delta', index, id, name, argumentsDelta: args };
           yield { type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: args } };
         }
+        if (action.usage) yield { type: 'usage', usage: action.usage };
         yield { type: 'finish', reason: { kind: action.tool ? 'tool-calls' : 'stop' } };
       }
     }

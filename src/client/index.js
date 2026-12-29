@@ -48,6 +48,8 @@ window.__ModuleLoader__.load({
       .whale-settings .activity + .activity { border-top:1px solid var(--dsw-alias-border-l1); }
       .whale-settings .activity .heading { flex-wrap:wrap; gap:2px 12px; }
       .whale-settings .activity time { font-variant-numeric:tabular-nums; }
+      .whale-settings .timeline { border-inline-start:2px solid var(--dsw-alias-border-l1); padding-inline-start:12px; }
+      .whale-settings .timeline time { font-variant-numeric:tabular-nums; margin-right:10px; }
       .whale-settings .recent .session-list { padding:0 12px; max-height:340px; }
       .whale-settings .filters { display:flex; flex-wrap:wrap; gap:8px; margin:10px 0; }
       .whale-settings .filters label { flex:1 1 130px; min-width:0; }
@@ -81,6 +83,7 @@ window.__ModuleLoader__.load({
         activeStart: active.start, activeEnd: active.end,
         minMinutes: String(value.minMinutes ?? 60),
         maxMinutes: String(value.maxMinutes ?? 180),
+        adaptiveRest: value.adaptiveRest ?? false,
         rollEnabled: value.rollEnabled ?? false, wakeChance: String(value.wakeChance ?? 50), missBonus: String(value.missBonus ?? 10),
         idleMinutes: String(value.idleMinutes ?? 10),
         mergeMinutes: String(value.mergeMinutes ?? 5),
@@ -125,6 +128,17 @@ window.__ModuleLoader__.load({
       return { rows, loading, failed, reload: () => setRefresh(n => n + 1) };
     }
 
+    function Today({ rows, timezone }) {
+      const sum = key => rows.reduce((n, row) => n + (row.today?.[key] ?? 0), 0);
+      const wakes = sum('wakes'), attempts = sum('attempts'), calls = sum('calls');
+      if (!wakes) return null;
+      return h('details', null,
+        h('summary', { title: timezone }, `今日醒来 ${wakes} 次 · 静默做事 ${sum('work')} 次 · 生成正文 ${sum('texts')} 次`),
+        h('small', null, `生效范围内已结束的唤醒，含自然醒 ${sum('natural')} 次${attempts ? ` · 静默折叠成功 ${sum('folded')}/${attempts}` : ''}`),
+        h('small', null, calls ? `有调用记录的 ${sum('measured')} 轮共 ${calls} 次模型请求，${sum('reported')} 次上报用量。` : '这些唤醒没有模型调用统计。'),
+        sum('reported') > 0 && h('small', null, `已上报 token：输入 ${sum('input').toLocaleString()}（含缓存读取 ${sum('cached').toLocaleString()}） · 输出 ${sum('output').toLocaleString()}`));
+    }
+
     function Plans({ catalog, revision, workspace, writable, dice, timezone }) {
       const { rows, loading, failed, reload } = useRows('/whaletime/plans', revision);
       const [confirm, setConfirm] = useState(null);
@@ -161,10 +175,18 @@ window.__ModuleLoader__.load({
         error && h('small', { role: 'alert', className: 'error' }, error),
         failed ? h('small', { className: 'error', role: 'alert' }, '读取计划失败，请刷新重试。')
           : !loading && h(React.Fragment, null,
+            h(Today, { rows, timezone }),
             targets.map(row => h('div', { key: row.sessionId, className: 'activity' },
               h('div', { className: 'heading' }, h('strong', null, sessionName(catalog, row.sessionId)),
-                h('time', { title: timezone }, `${dice ? '下次掷骰' : '下次自然醒'} · ${row.natural}`)),
-              row.check && row.check !== row.natural && h('small', null, `预计检查 ${row.check}`))),
+                h('time', { title: timezone }, `${row.sleepMinutes ? '自己定的自然醒' : dice ? '下次掷骰' : '下次自然醒'} · ${row.natural}`)),
+              row.remaining != null && h('small', null, [
+                `今日${workspace ? '工作区' : ''}搭话剩余 ${row.remaining}/${row.limit}`,
+                row.cooldownUntil ? `冷却至 ${row.cooldownUntil}` : row.blocked,
+                row.waiting && `连续生成 ${row.waiting} 次正文后暂无真人发言`,
+                row.factor > 1 && `连续休息，间隔 ×${row.factor}`,
+                row.hasNote && '有一句留给自己的话',
+              ].filter(Boolean).join(' · ')),
+              row.check && row.check !== row.natural && h('small', null, [row.checkReason, `预计检查 ${row.check}`].filter(Boolean).join(' · ')))),
             !targets.length && h('small', null, workspace && rows.length ? '等待工作区内首次真人交谈。' : '当前没有自然醒安排。'),
             plans.length ? h('details', { open: true }, h('summary', null, `待执行计划（${plans.length}）`),
               h('div', { className: 'session-list' }, plans.map(item))) : h('small', null, '暂无待执行计划。')));
@@ -184,12 +206,19 @@ window.__ModuleLoader__.load({
         const info = [row.natural && `自然醒原定 ${row.natural}`, row.due?.length && `计划原定 ${row.due.join('、')}`,
           timing && `${({ near: '刚聊过', normal: '平常', far: '冷久了' })[timing.kind]} ×${timing.factor}${timing.minutes == null ? '' : `（距交谈 ${Math.round(timing.minutes)} 分钟）`}`,
           roll && `掷出 ${roll.value.toFixed(1)} / 命中线 ${roll.threshold.toFixed(1)}（加成 ${roll.bonus}）`].filter(Boolean);
-        return h('div', { className: 'activity', key: index },
-          h('div', { className: 'heading' }, h('strong', null, sessionName(catalog, row.sessionId)),
-            h('time', { className: 'muted', title: timezone }, row.time)),
-          h('div', null, result.join(' · ')),
-          info.length > 0 && h('small', null, info.join(' · ')),
-          (row.title || row.reason) && h('small', null, [...new Set([row.title, row.reason].filter(Boolean))].join(' · ')));
+        const usage = row.usage;
+        if (row.receivedNote) info.push('收到上次的留言');
+        if (row.leftNote) info.push('给下次醒来的自己留了话');
+        if (row.chosenAt) info.push(`自己定的下次自然醒 ${row.chosenAt}`);
+        if (row.waiting) info.push(`此前连续生成 ${row.waiting} 次正文后暂无真人发言`);
+        if (usage) info.push(`模型请求 ${usage.calls} 次` + (usage.reported ? `，${usage.reported} 次上报共 ${usage.input + usage.output} token` : '，用量未上报'));
+        const title = row.title || row.notes?.join('、') || activityLabels[row.activity] || row.activity;
+        const details = [...new Set([...result, ...(row.notes ?? []), row.reason].filter(s => s && s !== title))];
+        return h('div', { className: 'activity', key: `${row.sessionId}-${row.time}-${index}` },
+          h('div', null, h('time', { className: 'muted', title: timezone }, row.time), h('strong', null, title)),
+          h('small', null, [sessionName(catalog, row.sessionId), ...details].join(' · ')),
+          row.results?.map(p => h('small', { key: p.id, title: p.id }, `计划 ${p.id.slice(0, 8)} · ${p.outcome}${p.next ? ` · 下次 ${p.next}` : ''}`)),
+          info.length > 0 && h('details', null, h('summary', null, '触发详情'), h('small', null, info.join(' · '))));
       }
       return h('section', { className: 'recent', 'aria-label': '最近触发' },
         h('div', { className: 'heading' }, h('h3', null, '最近触发'),
@@ -203,10 +232,10 @@ window.__ModuleLoader__.load({
               h('option', { value: '' }, '全部活动'), Object.entries(activityLabels).map(([key, label]) => h('option', { key, value: key }, label))))),
           filtered && h('button', { type: 'button', onClick: () => { setSessionId(''); setActivity(''); setDay(''); } }, '清除筛选')),
         failed ? h('small', { className: 'error', role: 'alert' }, '读取日志失败，请刷新重试。')
-          : !loading && rows.length ? h(React.Fragment, null, entry(rows[0], 0),
-            rows.length > 1 && h('details', null,
-              h('summary', null, `更早的记录（${rows.length - 1}）`),
-              h('div', { className: 'session-list' }, rows.slice(1).map(entry))))
+          : !loading && rows.length ? h('div', { className: 'timeline' }, rows.slice(0, 3).map(entry),
+            rows.length > 3 && h('details', null,
+              h('summary', null, `更早的记录（${rows.length - 3}）`),
+              h('div', { className: 'session-list' }, rows.slice(3).map(entry))))
             : !loading && h('small', null, filtered ? '没有符合条件的记录。' : '当前生效范围内还没有触发记录。'));
     }
 
@@ -286,7 +315,7 @@ window.__ModuleLoader__.load({
         try {
           const accepted = await form.mutate(Object.entries({
             scopeMode: draft.scopeMode, sessionIds, workspacePaths, timezone, active, minMinutes, maxMinutes,
-            rollEnabled: draft.rollEnabled, wakeChance, missBonus,
+            adaptiveRest: draft.adaptiveRest, rollEnabled: draft.rollEnabled, wakeChance, missBonus,
             idleMinutes, mergeMinutes, quiet, cooldownMinutes, dailyLimit,
             nearThresholdMinutes, nearFactor, farThresholdMinutes, farFactor,
           }).map(([field, value]) => ({ op: 'set', path: [field], value })), revision);
@@ -392,9 +421,12 @@ window.__ModuleLoader__.load({
                   h('input', { id: id + '-max', type: 'number', min: 1, step: 1, required: true,
                     value: draft.maxMinutes, onChange: event => change('maxMinutes', event.target.value) }))),
               h('div', { className: 'scope-modes' }, h('label', null,
+                h('input', { type: 'checkbox', checked: draft.adaptiveRest, onChange: e => change('adaptiveRest', e.target.checked) }), '连续休息后延长间隔')),
+              draft.adaptiveRest && h('small', null, '连续两次自然醒后直接休息，间隔延至 1.5 倍，三次起为 2 倍。聊天或做事后恢复。计划照常到期。'),
+              h('div', { className: 'scope-modes' }, h('label', null,
                 h('input', { type: 'checkbox', checked: draft.rollEnabled, onChange: e => change('rollEnabled', e.target.checked) }), '自然醒前掷骰')),
               draft.rollEnabled ? h(React.Fragment, null,
-                h('small', null, '每次到点先在本地掷一次。未中时不调用模型，命中后加成清零。有到期计划时直接执行。'),
+                h('small', null, '随机安排的自然醒先在本地掷一次。未中时不调用模型，命中后加成清零。到期计划和自己定的自然醒免掷骰。'),
                 h('div', { className: 'fields' },
                   h('label', null, '基础概率（%）', h('input', { type: 'number', min: 1, max: 100, required: true, value: draft.wakeChance, onChange: e => change('wakeChance', e.target.value) })),
                   h('label', null, '每次未中加成（百分点）', h('input', { type: 'number', min: 0, max: 100, required: true, value: draft.missBonus, onChange: e => change('missBonus', e.target.value) }))),
@@ -447,7 +479,7 @@ window.__ModuleLoader__.load({
               Number(draft.nearThresholdMinutes) <= Number(draft.idleMinutes) && h('p', { role: 'status', className: 'error' },
                 `至少空闲 ${draft.idleMinutes} 分钟才会醒来。「刚聊过」阈值需要大于 ${draft.idleMinutes} 分钟才能生效。`),
               h('div', { className: 'example' }, selected.length
-                ? `${byWorkspace ? '生效' : '绑定'} ${selected.length} 个${scopeLabel} · ${activeText}内每 ${draft.minMinutes || '…'}–${draft.maxMinutes || '…'} 分钟${draft.rollEnabled ? '掷骰' : '自然醒'}一次 · 刚聊完至少等 ${draft.idleMinutes || '…'} 分钟`
+                ? `${byWorkspace ? '生效' : '绑定'} ${selected.length} 个${scopeLabel} · ${activeText}内${draft.rollEnabled ? '掷骰' : '自然醒'}，基础间隔 ${draft.minMinutes || '…'}–${draft.maxMinutes || '…'} 分钟 · 刚聊完至少等 ${draft.idleMinutes || '…'} 分钟`
                 : `尚未选择${scopeLabel}，鲸时保持休眠。`)),
             h('div', { className: 'actions' },
               h('button', { className: 'primary', type: 'submit', disabled: !dirty || busy }, busy ? '保存中…' : '保存设置'),

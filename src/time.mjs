@@ -25,9 +25,14 @@ export function calendar(config, random = Math.random) {
     const [h, m] = local(ms).slice(11, 16).split(':').map(Number);
     return (h * 60 + m - window.start + 1440) % 1440 < window.length;
   }
-  function nextNatural(now) {
+  function nextNatural(now, streak = 0) {
     const max = active.length === 1440 ? maxMinutes : Math.min(active.length - 1, maxMinutes);
-    const interval = (minMinutes + Math.floor(random() * (max - minMinutes + 1))) * minute;
+    const base = minMinutes + Math.floor(random() * (max - minMinutes + 1));
+    const delay = Math.ceil(base * restFactor(streak));
+    const interval = (active.length === 1440 ? delay : Math.min(active.length - 1, delay)) * minute;
+    return inWindow(now, interval);
+  }
+  function inWindow(now, interval) {
     if (active.length === 1440) return now + interval;
     // 只在排下一次自然醒时沿真实时间寻找窗口，跨午夜及夏令时不假设一天固定 24 小时。
     let start = now;
@@ -41,11 +46,15 @@ export function calendar(config, random = Math.random) {
     throw new Error('无法计算自然醒时间');
   }
   return {
-    local, nextNatural,
+    local, nextNatural, nextActive: ms => inWindow(ms, 0),
     active: ms => inside(ms, active),
     quiet: ms => inside(ms, quiet),
     day: ms => local(ms).slice(0, 10),
   };
+}
+
+export function restFactor(streak) {
+  return streak >= 3 ? 2 : streak === 2 ? 1.5 : 1;
 }
 
 export function advance(plan, now) {

@@ -9,6 +9,7 @@ export const Config = z.object({
   active: z.string().min(1).default('08:00-23:00').volatile(),
   minMinutes: z.natural().min(1).default(60).volatile(),
   maxMinutes: z.natural().min(1).default(180).volatile(),
+  adaptiveRest: z.boolean().default(false).volatile(),
   rollEnabled: z.boolean().default(false).volatile(),
   wakeChance: z.natural().min(1).max(100).default(50).volatile(),
   missBonus: z.natural().max(100).default(10).volatile(),

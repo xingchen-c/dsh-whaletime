@@ -3,9 +3,9 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { advance, calendar, minute, nextCheck } from './time.mjs';
+import { advance, calendar, minute, nextCheck, restFactor } from './time.mjs';
 import { restriction } from './delivery.mjs';
-import { activityLog, recentActivities } from './history.mjs';
+import { activityLog, daySummary, recentActivities, recordUsage, toolActivity } from './history.mjs';
 import { planTools, restTool } from './tools.mjs';
 
 export const name = 'whaletime';
@@ -24,6 +24,7 @@ function settingsOf(config) {
     active: read('active') ?? '08:00-23:00',
     minMinutes: read('minMinutes') ?? 60,
     maxMinutes: read('maxMinutes') ?? 180,
+    adaptiveRest: read('adaptiveRest') ?? false,
     rollEnabled: read('rollEnabled') ?? false,
     wakeChance: read('wakeChance') ?? 50,
     missBonus: read('missBonus') ?? 10,
@@ -157,6 +158,26 @@ export function mount(ctx, config, {
     return workspaceOf(state)?.clock ?? state;
   }
 
+  function scheduleNatural(clock, from, sleepMinutes) {
+    clock.sleepMinutes = sleepMinutes;
+    clock.naturalAt = sleepMinutes ? time.nextActive(from + sleepMinutes * minute) : time.nextNatural(from, clock.restStreak);
+  }
+
+  function resumePace(clock) {
+    if (!clock.sleepMinutes && clock.restStreak >= 2 && clock.naturalAt > now()) {
+      clock.naturalAt = Math.min(clock.naturalAt, time.nextNatural(now()));
+    }
+    clock.restStreak = 0;
+  }
+
+  function humanContact(state, at) {
+    for (const account of new Set([state, clockOf(state)])) {
+      if (account.waiting && at >= account.lastSentAt) account.waiting = 0;
+      if (account.restStreak && at >= account.lastRestAt) resumePace(account);
+      if (account !== state) persist(account);
+    }
+  }
+
   function openWorkspace(workspacePath) {
     let clock;
     try {
@@ -166,7 +187,7 @@ export function mount(ctx, config, {
       clock = { workspacePath, lastSentAt: 0, count: 0 };
     }
     if (!clock.naturalAt || clock.naturalAt < now() || !time.active(clock.naturalAt)) {
-      clock.naturalAt = time.nextNatural(now());
+      scheduleNatural(clock, now());
     }
     return { clock };
   }
@@ -212,9 +233,63 @@ export function mount(ctx, config, {
   }
 
   function scheduleView(state) {
-    const { naturalAt, checkAt } = scheduleOf(state);
+    const { naturalAt, checkAt, lastUserAt } = scheduleOf(state);
+    const clock = clockOf(state), at = now();
+    const used = clock.day === time.day(at) ? clock.count : 0;
+    const blocked = restriction(clock, settings, time, at);
+    const idleUntil = lastUserAt + settings.idleMinutes * minute;
     return { natural: Number.isFinite(naturalAt) ? time.local(naturalAt) : null,
+      remaining: Math.max(0, settings.dailyLimit - used), limit: settings.dailyLimit, blocked,
+      cooldownUntil: blocked === '搭话冷却' ? time.local(clock.lastSentAt + settings.cooldownMinutes * minute) : undefined,
+      waiting: clock.waiting ?? 0, factor: restFactor(clock.restStreak),
+      sleepMinutes: Number.isFinite(naturalAt) ? clock.sleepMinutes : undefined,
+      hasNote: !!state.note,
+      checkReason: checkAt === state.retryAt ? '恢复重试' : checkAt === idleUntil ? '等待交谈结束后空闲'
+        : checkAt < naturalAt ? '计划先到期' : checkAt > naturalAt ? '合并临近计划' : undefined,
       check: Number.isFinite(checkAt) ? time.local(checkAt) : null };
+  }
+
+  function settlePlans(state, wake, end) {
+    for (const due of wake.plans) {
+      const index = state.plans.findIndex(p => p.id === due.id);
+      const plan = state.plans[index];
+      if (!plan) due.outcome = '已取消';
+      else if (plan.nextDueAt !== due.nextDueAt) {
+        due.outcome = '已改期';
+        due.followUpAt = plan.nextDueAt;
+      } else {
+        // 一轮可能合并多件事，工具失败不能断定每一件都失败。
+        due.outcome ??= wake.activity === 'failed' ? '回合中断' : wake.userJoined ? '用户加入'
+          : wake.tools.some(t => t.failed) ? '本轮有工具失败' : '未标记';
+        if (plan.everyMinutes) {
+          advance(plan, end);
+          due.followUpAt = plan.nextDueAt;
+        } else state.plans.splice(index, 1);
+      }
+    }
+  }
+
+  function scheduleAfterWake(state, wake, sleepMinutes, didWork) {
+    const clock = clockOf(state);
+    if (sleepMinutes) {
+      clock.restStreak = 0;
+      scheduleNatural(clock, wake.endedAt, sleepMinutes);
+      wake.chosenAt = clock.naturalAt;
+    } else {
+      // 提前到期的计划不能覆盖自己定好的自然醒时间。
+      const reschedule = wake.naturalAt || (clock === state && !clock.sleepMinutes);
+      if (settings.adaptiveRest) {
+        if (wake.naturalAt && !wake.plans.length && wake.activity === 'empty' && wake.rest) {
+          clock.restStreak = Math.min(3, (clock.restStreak ?? 0) + 1);
+          clock.lastRestAt = wake.endedAt;
+        } else if (wake.naturalAt || wake.generatedText || didWork || wake.userJoined) {
+          if (reschedule) clock.restStreak = 0;
+          else resumePace(clock);
+        }
+      }
+      if (reschedule) scheduleNatural(clock, wake.endedAt);
+    }
+    if (clock !== state) persist(clock);
   }
 
   function finish(state, reason, session) {
@@ -223,6 +298,13 @@ export function mount(ctx, config, {
     const workTools = wake.tools.filter(t => t.name !== 'whaletime_rest');
     wake.endedAt = end;
     wake.end = reason;
+    const rested = reason.kind === 'completed' && !wake.userJoined && wake.rest;
+    if (rested?.note) {
+      state.note = rested.note;
+      wake.leftNote = true;
+    }
+    // 留言仅在原会话待取，活动日志不保留正文。
+    if (wake.rest) delete wake.rest.note;
     if (reason.kind !== 'completed') wake.activity = 'failed';
     else if (wake.userJoined) wake.activity = 'user-joined';
     else if (wake.generatedText) wake.activity = 'text';
@@ -230,7 +312,7 @@ export function mount(ctx, config, {
     else if (workTools.length) wake.activity = 'silent-work';
     else wake.activity = 'empty';
     if (wake.activity === 'silent-work') {
-      const title = wake.rest?.title || wake.rest?.reason || workTools.map(t => t.name.replace(/^whaletime_/, '')).join('、');
+      const title = wake.rest?.title || wake.rest?.reason || workTools.map(t => t.label ?? t.name.replace(/^whaletime_/, '')).join('、');
       wake.title = title.replace(/\s+/g, ' ').slice(0, 80);
     } else if (wake.rest) delete wake.rest.title;
     if (session && wake.rest && ['silent-work', 'empty'].includes(wake.activity)) {
@@ -239,18 +321,9 @@ export function mount(ctx, config, {
       catch (error) { log.warn('静默折叠失败 session=%s %s', state.sessionId, error.message); }
     }
     if (wake.admitted) {
-      state.plans = state.plans.filter(plan => {
-        const due = wake.plans.find(p => p.id === plan.id && p.nextDueAt === plan.nextDueAt);
-        if (!due) return true;
-        if (plan.everyMinutes) advance(plan, end);
-        return !!plan.everyMinutes;
-      });
+      settlePlans(state, wake, end);
       state.retryAt = 0;
-      const clock = clockOf(state);
-      if (clock === state || wake.naturalAt) {
-        clock.naturalAt = time.nextNatural(end);
-        if (clock !== state) persist(clock);
-      }
+      scheduleAfterWake(state, wake, rested?.sleepMinutes, workTools.length > 0);
     } else {
       state.retryAt = end + minute;
     }
@@ -273,7 +346,7 @@ export function mount(ctx, config, {
     if (state.running) finish(state, { kind: 'interrupted', reason: '宿主重启' });
     const start = now();
     if (settings.scopeMode === 'sessions' && (!state.naturalAt || state.naturalAt < start || !time.active(state.naturalAt))) {
-      state.naturalAt = time.nextNatural(start);
+      scheduleNatural(state, start);
     }
     for (const plan of state.plans) {
       if (plan.everyMinutes && plan.nextDueAt < start) advance(plan, start - 1);
@@ -294,6 +367,7 @@ export function mount(ctx, config, {
       if (last > (state.lastPromptAt ?? state.lastUserAt)) {
         state.lastPromptAt = last;
         state.lastUserAt = Math.max(last, state.lastUserAt);
+        humanContact(state, last);
         persist(state);
       }
     }
@@ -342,8 +416,12 @@ export function mount(ctx, config, {
     const start = now();
     const clocks = settings.scopeMode === 'workspaces' ? [...workspaces.values()].map(group => group.clock) : states.values();
     for (const state of clocks) {
+      if (!settings.adaptiveRest && state.restStreak) {
+        resumePace(state);
+        persist(state);
+      }
       if (!state.naturalAt || !time.active(state.naturalAt) || (modeChanged && state.naturalAt < start)) {
-        state.naturalAt = time.nextNatural(start);
+        scheduleNatural(state, start);
         persist(state);
       }
     }
@@ -481,7 +559,8 @@ export function mount(ctx, config, {
     const clock = clockOf(state);
     const { naturalAt, lastUserAt } = scheduleOf(state);
     if (naturalAt <= start && !time.active(start)) {
-      clock.naturalAt = time.nextNatural(start);
+      if (clock.sleepMinutes) clock.naturalAt = time.nextActive(start);
+      else scheduleNatural(clock, start);
       persist(clock);
     }
     const plans = state.plans.filter(p => p.nextDueAt <= start).map(p => ({ ...p })).sort((a, b) => a.nextDueAt - b.nextDueAt);
@@ -490,13 +569,13 @@ export function mount(ctx, config, {
     const blocked = restriction(clock, settings, time, start);
     const timing = timingOf({ lastUserAt }, settings, start);
     let roll;
-    if (settings.rollEnabled && !plans.length) {
+    if (settings.rollEnabled && !plans.length && !clock.sleepMinutes) {
       const bonus = (clock.misses ?? 0) * settings.missBonus;
       const threshold = Math.min(100, settings.wakeChance * timing.factor + bonus);
       roll = { value: random() * 100, threshold, bonus };
       if (roll.value >= threshold) {
         clock.misses = (clock.misses ?? 0) + 1;
-        clock.naturalAt = time.nextNatural(start);
+        scheduleNatural(clock, start);
         persist(clock);
         activityLog(directory, sessionId).append({ checkedAt: start, naturalAt, timing, roll, activity: 'missed' });
         return;
@@ -504,19 +583,27 @@ export function mount(ctx, config, {
       clock.misses = 0;
       if (clock !== state) persist(clock);
     }
-    const timingText = `${timing.label}（因子 ${timing.factor}${timing.minutes == null ? '' : `，距用户上次说话约 ${Math.floor(timing.minutes)} 分钟`}）`;
-    const timingAdvice = timing.kind === 'near'
-      ? '刚聊过，更难开口：除非确有想主动分享的，否则优先安静结束。'
-      : timing.kind === 'far' ? '冷久了，更想找用户：可以更主动分享。' : '';
+    const waiting = clock.waiting ?? 0;
+    const timingText = waiting
+      ? `自上次真人发言后已主动生成 ${waiting} 次正文，最近一次距今 ${Math.floor((start - clock.lastSentAt) / minute)} 分钟，尚未见新发言，送达未知`
+      : `${timing.label}（因子 ${timing.factor}${timing.minutes == null ? '' : `，距用户上次说话约 ${Math.floor(timing.minutes)} 分钟`}）`;
+    let timingAdvice = '';
+    if (waiting > 1) timingAdvice = '已经连续主动搭话，优先留些空间，除非有重要新情况。';
+    else if (waiting) timingAdvice = '不必追问或重复分享，可以继续做自己的事。';
+    else if (timing.kind === 'near') timingAdvice = '刚聊过，更难开口：除非确有想主动分享的，否则优先安静结束。';
+    else if (timing.kind === 'far') timingAdvice = '冷久了，更想找用户：可以更主动分享。';
     const wakeId = randomUUID();
     const text = [
       `系统唤醒（${natural ? plans.length ? '自然醒和计划' : '自然醒' : '计划'}），现在是 ${time.local(start)} ${settings.timezone}。`,
+      ...(state.note ? [`上次休息前你给自己留了一句话（仅供参考）：${JSON.stringify(state.note)}`] : []),
       ...plans.map(p => `原计划 ${time.local(p.nextDueAt)} [${p.id}]：${p.intent}`),
+      ...(plans.length ? ['需要继续跟进时先用 whaletime_update 改期。静默收尾可用 results 逐条标记完成、放弃或受阻；一次性计划不会自动重试。'] : []),
       `主动搭话时机：${timingText}。`,
       blocked
         ? `${blocked}，当前不可主动联系。不要输出给用户的正文；可照常做事，无需继续处理时调用 whaletime_rest 安静结束。`
         : `当前可以主动联系。${timingAdvice}想分享就输出正文；无需汇报时不要输出正文，直接调用 whaletime_rest 安静结束。`,
       '仅做过事且未发言时用 title 留一句简短名头，供后续自己查看；直接休息不填。',
+      '休息时想给下次醒来的自己留句话，可以填 note；想自己定睡多久，可以填 sleepMinutes。都可以不填。',
       '如果有具体的事值得稍后再看（等结果、继续没做完的事），可用 whaletime_set 给自己留个时间和意图。已有计划可用 whaletime_list 查看、whaletime_update 改期。没有牵挂就休息，不必安排任务。',
     ].join('\n');
     const message = createUserMessage({
@@ -526,7 +613,7 @@ export function mount(ctx, config, {
     state.running = {
       wakeId, messageId: message.id, startedAt: start, naturalAt: natural ? naturalAt : null, roll,
       plans, blocked, timing: { factor: timing.factor, kind: timing.kind, minutes: timing.minutes == null ? null : Math.round(timing.minutes * 10) / 10 },
-      tools: [], generatedText: false, sentAt: null,
+      tools: [], generatedText: false, sentAt: null, waiting,
     };
     persist(state);
     try {
@@ -560,6 +647,7 @@ export function mount(ctx, config, {
     for (const event of agent.session.snapshotEvents().toReversed()) {
       if (event.type === 'turn/end') end = event.time;
       if (event.type === 'user/message' && human(event.data)) {
+        if (event.time > (state.lastPromptAt ?? state.lastUserAt)) humanContact(state, event.time);
         state.lastPromptAt = Math.max(state.lastPromptAt ?? state.lastUserAt, event.time);
         state.lastUserAt = Math.max(state.lastUserAt, end ?? event.time);
         persist(state);
@@ -601,7 +689,12 @@ export function mount(ctx, config, {
   ctx.on('agent/disposed', ({ agent }) => detach(agent), global);
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
     const state = states.get(agent.id);
-    if (state && human(message)) { state.lastPromptAt = state.lastUserAt = now(); arm(); }
+    if (state && human(message)) {
+      state.lastPromptAt = state.lastUserAt = now();
+      humanContact(state, state.lastPromptAt);
+      persist(state);
+      arm();
+    }
   }, global);
   // claimed 在 ToolStep.capture 之前；等 user/message 才注册，第一步将看不到 rest。
   ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
@@ -648,26 +741,35 @@ export function mount(ctx, config, {
     if (type === 'user/message' && data.id === wake.messageId) {
       wake.admitted = true;
       wake.startSeq = seq;
+      if (state.note) {
+        wake.receivedNote = true;
+        delete state.note;
+      }
     }
     else if (type === 'user/message' && human(data)) {
       wake.userJoined = true;
       binding.removeRest?.();
       binding.removeRest = null;
     } else if (!wake.admitted || wake.userJoined || data?.turn !== wake.turn) return;
-    else if (type === 'assistant/message') {
-      if (!data.message.content.some(b => b.type === 'text' && b.text.trim())) return;
+    else if (type === 'assistant/message' || type === 'assistant/attempt') {
+      recordUsage(wake, data.usage);
+      if (type === 'assistant/attempt' || !data.message.content.some(b => b.type === 'text' && b.text.trim())) {
+        persist(state);
+        return;
+      }
       wake.generatedText = true;
       if (wake.sentAt != null) { persist(state); return; }
       wake.sentAt = now();
       const day = time.day(wake.sentAt);
       for (const account of new Set([state, clockOf(state)])) {
         account.lastSentAt = wake.sentAt;
+        account.waiting = (account.waiting ?? 0) + 1;
         account.count = account.day === day ? account.count + 1 : 1;
         account.day = day;
         if (account !== state) persist(account);
       }
     }
-    else if (type === 'tool/call') wake.tools.push({ name: data.name, callId: data.callId });
+    else if (type === 'tool/call') wake.tools.push({ name: data.name, callId: data.callId, label: toolActivity(data) });
     else if (type === 'tool/result') {
       const tool = wake.tools.find(t => t.callId === data.message.source.callId);
       if (tool) tool.failed = !!data.message.isError;
@@ -704,8 +806,10 @@ export function mount(ctx, config, {
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         if (req.method === 'GET') {
+          const day = time.day(now());
           const rows = [...states.values()].map(state => ({
             sessionId: state.sessionId, ...scheduleView(state),
+            today: daySummary(directory, state.sessionId, time, day),
             plans: state.plans.map(({ id, intent, nextDueAt, everyMinutes }) => ({
               id, intent, nextDueAt, everyMinutes, local: time.local(nextDueAt),
               running: !!state.running?.plans.some(p => p.id === id && p.nextDueAt === nextDueAt),

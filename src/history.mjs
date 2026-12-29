@@ -1,6 +1,48 @@
 import { appendFileSync, closeSync, existsSync, fstatSync, openSync, readSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+export function toolActivity({ name, arguments: args }) {
+  if (name === 'feiyu_recall') return '查阅日记';
+  if (['read', 'edit', 'write'].includes(name)) {
+    let path;
+    try { path = JSON.parse(args)?.file_path; }
+    catch { return; } // 宿主也会记录参数解析失败的调用。
+    if (typeof path === 'string' && /(?:^|[\\/])手记\.md$/.test(path)) return name === 'read' ? '翻阅手记' : '写手记';
+  }
+}
+
+export function recordUsage(wake, usage) {
+  const cost = wake.usage ??= { calls: 0, reported: 0, input: 0, cached: 0, output: 0 };
+  cost.calls++;
+  if (usage) {
+    cost.reported++;
+    cost.input += usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+    cost.cached += usage.cacheReadTokens ?? 0;
+    cost.output += usage.outputTokens;
+  }
+}
+
+export function daySummary(directory, sessionId, time, day) {
+  const totals = { wakes: 0, natural: 0, work: 0, texts: 0, attempts: 0, folded: 0,
+    measured: 0, calls: 0, reported: 0, input: 0, cached: 0, output: 0 };
+  const rows = activityLog(directory, sessionId).recent(Infinity,
+    w => w.admitted && time.day(w.startedAt) === day,
+    w => time.day(w.endedAt ?? w.checkedAt ?? w.startedAt) < day);
+  for (const w of rows) {
+    totals.wakes++;
+    if (w.naturalAt) totals.natural++;
+    if (w.activity === 'silent-work') totals.work++;
+    if (w.generatedText) totals.texts++;
+    if (w.folded != null) totals.attempts++;
+    if (w.folded) totals.folded++;
+    if (w.usage) {
+      totals.measured++;
+      for (const key of ['calls', 'reported', 'input', 'cached', 'output']) totals[key] += w.usage[key];
+    }
+  }
+  return totals;
+}
+
 export function activitySummary(w, local) {
   const plans = w.plans ?? [];
   return {
@@ -8,6 +50,12 @@ export function activitySummary(w, local) {
     trigger: w.naturalAt ? (plans.length ? '自然醒和计划' : '自然醒') : w.startedAt == null ? '恢复检查' : '计划',
     natural: w.naturalAt ? local(w.naturalAt) : undefined,
     due: plans.filter(p => p.nextDueAt != null).map(p => local(p.nextDueAt)),
+    results: plans.filter(p => p.outcome).map(p => ({ id: p.id, outcome: p.outcome,
+      next: p.followUpAt ? local(p.followUpAt) : undefined })),
+    notes: [...new Set((w.tools ?? []).filter(t => t.label && t.failed === false).map(t => t.label))],
+    usage: w.usage, waiting: w.waiting,
+    leftNote: w.leftNote, receivedNote: w.receivedNote,
+    chosenAt: w.chosenAt ? local(w.chosenAt) : undefined,
     timing: w.timing, roll: w.roll,
     activity: w.activity ?? w.end?.kind ?? 'running', title: w.activity === 'silent-work' ? w.title : undefined,
     restriction: w.blocked, generatedText: w.generatedText, folded: w.folded,
@@ -43,7 +91,7 @@ export function activityLog(directory, sessionId) {
     append(wake) {
       appendFileSync(file, JSON.stringify(wake) + '\n', { mode: 0o600 });
     },
-    recent(limit, matches = () => true) {
+    recent(limit, matches = () => true, stop = () => false) {
       if (!existsSync(file)) return [];
       const fd = openSync(file, 'r');
       try {
@@ -61,6 +109,7 @@ export function activityLog(directory, sessionId) {
           for (const line of block.toString('utf8', cut + 1).split('\n').reverse()) {
             if (!line) continue;
             const wake = JSON.parse(line);
+            if (stop(wake)) return rows;
             if (matches(wake)) rows.push(wake);
             if (rows.length === limit) break;
           }
