@@ -73,7 +73,7 @@ export function planTools(agent, state, options) {
 }
 
 export function restTool(agent, wake, current) {
-  return tool('rest', '无事可报、被限制主动联系或无需打扰用户时，作为唯一动作调用，安静结束这次自主活动；调用时不要输出任何正文。', {
+  return tool('rest', '仅在鲸时唤醒期间提供，真人加入后撤下。无需打扰用户时单独调用，安静结束本轮，不要输出正文。', {
     title: { ...text, description: '仅做事后静默时填写，作为日志与上下文的一行记录，不发给用户。直接休息不填。' },
     reason: { ...text, description: '简短说明为什么安静结束（可选）' },
     note: { ...text, maxLength: 120, description: '有没说完的想法时，给本会话下次醒来的自己留一句话。可省略，不用汇报。' },

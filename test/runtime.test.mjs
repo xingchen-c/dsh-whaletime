@@ -452,6 +452,25 @@ test('出站不拦截：模型违背受限提示时正文仍会发出并如实�
   assert.ok(wake.sentAt);
 });
 
+test('普通定时任务误调 rest 后，下次鲸时第一步仍明确提供并能静默收尾', async t => {
+  const { boot, read } = fixture(t);
+  const app = await boot();
+  app.script.push(rest(), text('任务结束'), rest());
+  app.agent().followup(createUserMessage({ source: { kind: 'schedule' }, content: [{ type: 'text', text: '普通定时任务' }] }));
+  await app.agent().whenIdle();
+  const offersRest = request => request.tools.some(tool => tool.name === 'whaletime_rest');
+  assert.equal(offersRest(app.calls[0]), false);
+  const result = app.agent().session.snapshotEvents().find(e => e.type === 'tool/result').data.message;
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /unknown tool.*whaletime_rest/i);
+  await app.step(30);
+  assert.ok(offersRest(app.calls[2]));
+  const wake = app.calls[2].messages.find(m => m.source?.kind === 'schedule:whaletime');
+  assert.match(wake.content[0].text, /本轮已提供 whaletime_rest.*当前工具列表/);
+  assert.equal(read().history[0].folded, true);
+  assert.deepEqual(app.wire, ['任务结束']);
+});
+
 test('用户中途插入 next-step，立即回到正常对话，不能再用 rest', async t => {
   const { boot, read } = fixture(t);
   const app = await boot({ dailyLimit: 0 });

@@ -594,7 +594,7 @@ export function mount(ctx, config, {
     else if (timing.kind === 'far') timingAdvice = '冷久了，更想找用户：可以更主动分享。';
     const wakeId = randomUUID();
     const text = [
-      `系统唤醒（${natural ? plans.length ? '自然醒和计划' : '自然醒' : '计划'}），现在是 ${time.local(start)} ${settings.timezone}。`,
+      `鲸时唤醒（${natural ? plans.length ? '自然醒和计划' : '自然醒' : '计划'}），现在是 ${time.local(start)} ${settings.timezone}。本轮已提供 whaletime_rest，普通定时任务和真人聊天不提供。请以当前工具列表为准，其他回合的报错不影响本轮。`,
       ...(state.note ? [`上次休息前你给自己留了一句话（仅供参考）：${JSON.stringify(state.note)}`] : []),
       ...plans.map(p => `原计划 ${time.local(p.nextDueAt)} [${p.id}]：${p.intent}`),
       ...(plans.length ? ['需要继续跟进时先用 whaletime_update 改期。静默收尾可用 results 逐条标记完成、放弃或受阻；一次性计划不会自动重试。'] : []),
