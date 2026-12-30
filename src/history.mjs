@@ -1,15 +1,9 @@
 import { appendFileSync, closeSync, existsSync, fstatSync, openSync, readSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-export function toolActivity({ name, arguments: args }) {
-  if (name === 'feiyu_recall') return '查阅日记';
-  if (['read', 'edit', 'write'].includes(name)) {
-    let path;
-    try { path = JSON.parse(args)?.file_path; }
-    catch { return; } // 宿主也会记录参数解析失败的调用。
-    if (typeof path === 'string' && /(?:^|[\\/])手记\.md$/.test(path)) return name === 'read' ? '翻阅手记' : '写手记';
-  }
-}
+const labels = new Map([['read', '读取文件'], ['edit', '编辑文件'], ['write', '写入文件'],
+  ['whaletime_watch', '关注变化'], ['whaletime_share', '留待分享']]);
+export const toolActivity = ({ name }) => labels.get(name);
 
 export function recordUsage(wake, usage) {
   const cost = wake.usage ??= { calls: 0, reported: 0, input: 0, cached: 0, output: 0 };
@@ -53,7 +47,7 @@ export function activitySummary(w, local) {
     results: plans.filter(p => p.outcome).map(p => ({ id: p.id, outcome: p.outcome,
       next: p.followUpAt ? local(p.followUpAt) : undefined })),
     notes: [...new Set((w.tools ?? []).filter(t => t.label && t.failed === false).map(t => t.label))],
-    usage: w.usage, waiting: w.waiting,
+    usage: w.usage, waiting: w.waiting, response: w.response, cause: w.cause,
     leftNote: w.leftNote, receivedNote: w.receivedNote,
     chosenAt: w.chosenAt ? local(w.chosenAt) : undefined,
     timing: w.timing, roll: w.roll,

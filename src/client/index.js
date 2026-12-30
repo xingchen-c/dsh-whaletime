@@ -146,7 +146,7 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState('');
       const targets = rows.filter(row => row.natural);
       const plans = rows.flatMap(row => row.plans.map(plan => ({ ...plan, sessionId: row.sessionId })))
-        .sort((a, b) => a.nextDueAt - b.nextDueAt);
+        .sort((a, b) => (a.nextDueAt ?? Infinity) - (b.nextDueAt ?? Infinity));
       async function cancel(key) {
         setBusy(true); setError('');
         try {
@@ -167,7 +167,7 @@ window.__ModuleLoader__.load({
                 h('button', { type: 'button', disabled: busy, onClick: () => setConfirm(null) }, '保留'),
                 h('button', { type: 'button', className: 'error', disabled: busy, onClick: () => cancel(key) }, '确认取消'))
               : h('button', { type: 'button', disabled: busy, onClick: () => setConfirm(key) }, '取消计划'))),
-          h('small', null, `${plan.local} · ${sessionName(catalog, sessionId)}${plan.everyMinutes ? ` · 每 ${plan.everyMinutes} 分钟` : ' · 单次'}`));
+          h('small', null, `${plan.local} · ${sessionName(catalog, sessionId)} · ${plan.detail ?? (plan.everyMinutes ? `每 ${plan.everyMinutes} 分钟` : '单次')}`));
       }
       return h('section', { className: 'recent', 'aria-label': '唤醒与计划' },
         h('div', { className: 'heading' }, h('h3', null, '唤醒与计划'),
@@ -183,6 +183,8 @@ window.__ModuleLoader__.load({
                 `今日${workspace ? '工作区' : ''}搭话剩余 ${row.remaining}/${row.limit}`,
                 row.cooldownUntil ? `冷却至 ${row.cooldownUntil}` : row.blocked,
                 row.waiting && `连续生成 ${row.waiting} 次正文后暂无真人发言`,
+                row.response && `上次搭话：${row.response}`,
+                row.pace,
                 row.factor > 1 && `连续休息，间隔 ×${row.factor}`,
                 row.hasNote && '有一句留给自己的话',
               ].filter(Boolean).join(' · ')),
@@ -200,7 +202,7 @@ window.__ModuleLoader__.load({
       const query = filtered ? '?' + new URLSearchParams({ sessionId, activity, day }) : '';
       const { rows, loading, failed, reload } = useRows('/whaletime/history' + query, revision);
       function entry(row, index) {
-        const result = [row.trigger, activityLabels[row.activity] ?? row.activity, row.restriction,
+        const result = [row.cause ?? row.trigger, activityLabels[row.activity] ?? row.activity, row.restriction,
           row.folded === true ? '已折叠' : row.folded === false ? '未折叠' : null].filter(Boolean);
         const timing = row.timing, roll = row.roll;
         const info = [row.natural && `自然醒原定 ${row.natural}`, row.due?.length && `计划原定 ${row.due.join('、')}`,
@@ -211,6 +213,7 @@ window.__ModuleLoader__.load({
         if (row.leftNote) info.push('给下次醒来的自己留了话');
         if (row.chosenAt) info.push(`自己定的下次自然醒 ${row.chosenAt}`);
         if (row.waiting) info.push(`此前连续生成 ${row.waiting} 次正文后暂无真人发言`);
+        if (row.response) info.push(`上次搭话：${row.response}`);
         if (usage) info.push(`模型请求 ${usage.calls} 次` + (usage.reported ? `，${usage.reported} 次上报共 ${usage.input + usage.output} token` : '，用量未上报'));
         const title = row.title || row.notes?.join('、') || activityLabels[row.activity] || row.activity;
         const details = [...new Set([...result, ...(row.notes ?? []), row.reason].filter(s => s && s !== title))];

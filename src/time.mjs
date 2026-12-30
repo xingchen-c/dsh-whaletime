@@ -25,10 +25,10 @@ export function calendar(config, random = Math.random) {
     const [h, m] = local(ms).slice(11, 16).split(':').map(Number);
     return (h * 60 + m - window.start + 1440) % 1440 < window.length;
   }
-  function nextNatural(now, streak = 0) {
+  function nextNatural(now, streak = 0, pace) {
     const max = active.length === 1440 ? maxMinutes : Math.min(active.length - 1, maxMinutes);
     const base = minMinutes + Math.floor(random() * (max - minMinutes + 1));
-    const delay = Math.ceil(base * restFactor(streak));
+    const delay = Math.ceil(base * (pace === 'frequent' ? 0.5 : pace === 'slow' ? 2 : restFactor(streak)));
     const interval = (active.length === 1440 ? delay : Math.min(active.length - 1, delay)) * minute;
     return inWindow(now, interval);
   }
@@ -62,12 +62,16 @@ export function advance(plan, now) {
   plan.nextDueAt += (Math.floor((now - plan.nextDueAt) / period) + 1) * period;
 }
 
-export function nextCheck(state, config, naturalAt = state.naturalAt, lastUserAt = state.lastUserAt) {
-  const times = [naturalAt, ...state.plans.map(p => p.nextDueAt)];
+export function nextCheck(state, config, naturalAt = state.naturalAt, lastUserAt = state.lastUserAt, shareAt = Infinity) {
+  const times = [naturalAt, shareAt, ...state.plans.filter(p => p.nextDueAt != null && !pendingProbe(p)).map(p => p.nextDueAt)];
   const limit = Math.min(...times) + config.mergeMinutes * minute;
   const merged = Math.max(...times.filter(t => t <= limit));
-  return Math.max(merged, lastUserAt + config.idleMinutes * minute, state.retryAt);
+  const wake = Math.max(merged, lastUserAt + config.idleMinutes * minute, state.retryAt);
+  return Math.min(wake, ...state.plans.filter(pendingProbe).map(p => p.nextDueAt),
+    ...(state.shares ?? []).map(s => s.expiresAt));
 }
+
+export const pendingProbe = plan => plan.intervalMinutes && !plan.change;
 
 export function schedule(args, now, timezone) {
   const fields = ['at', 'afterMinutes', 'everyMinutes'].filter(key => args[key] !== undefined);
